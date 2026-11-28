@@ -1,10 +1,10 @@
 //> using scala "3.3.1"
 //> using dep "com.lihaoyi::requests:0.9.3"
-//> using dep "com.lihaoyi::ujson:3.1.4"
-//> using dep "com.itextpdf:itextpdf:5.5.13.6"
+//> using dep "com.lihaoyi::ujson:4.4.3"
+//> using dep "com.itextpdf:itextpdf:5.5.13.7"
 
 import com.sun.net.httpserver.{HttpServer, HttpHandler, HttpExchange}
-import java.net.{HttpURLConnection, InetSocketAddress, URI, URLDecoder}
+import java.net.{HttpURLConnection, InetSocketAddress, URLDecoder, URI}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
 import java.security.MessageDigest
@@ -59,6 +59,28 @@ object Main extends App {
   private def saveCachedPayload(cacheKey: String, payload: String): Unit = {
     stepCache.put(cacheKey, payload)
     Files.write(cacheDir.resolve(s"$cacheKey.json"), payload.getBytes(StandardCharsets.UTF_8))
+  }
+
+  private def humanizeAtom(atom: String): String =
+    atom
+      .stripPrefix("artifact_")
+      .stripPrefix("step_")
+      .split("_")
+      .filter(_.nonEmpty)
+      .map(_.capitalize)
+      .mkString(" ")
+
+  private def inferActionLabel(from: String, to: String): String = {
+    val combined = s"${from}_${to}"
+    if (combined.contains("rfi") || combined.contains("rfp") || combined.contains("rfq") || combined.contains("vendor") || combined.contains("procure")) {
+      s"Procure: ${humanizeAtom(to)}"
+    } else if (to.startsWith("artifact_")) {
+      s"Emit ${humanizeAtom(to)}"
+    } else if (combined.contains("verify") || combined.contains("inspect") || combined.contains("qa") || combined.contains("test")) {
+      s"Verify ${humanizeAtom(to)}"
+    } else {
+      s"${humanizeAtom(from)} -> ${humanizeAtom(to)}"
+    }
   }
 
   server.createContext("/", new HttpHandler {
@@ -275,9 +297,8 @@ object Main extends App {
 edge(from_state, to_state, capacity_int, variance_float).
 
 Rules:
-- Create 8 to 12 directed edges forming a connected DAG specific ONLY to the step and tasks below.
-- Do NOT use generic shipyard/hull stages unless they are explicitly in the tasks below.
-- Use lowercase_snake_case atoms without quotes.
+- Create 8 to 12 directed edges forming a connected DAG covering procurement (rfi, sow, rfp_rfq, vendor_vetting, award_po), engineering/compliance execution, inspection, and deliverable release.
+- Use descriptive lowercase_snake_case atoms without quotes.
 - capacity_int must be a positive integer (e.g., 10).
 - variance_float must be a decimal between 0.01 and 0.30 (e.g., 0.06).
 - Include at least 2 parallel branches that reconverge before the final state.
@@ -327,9 +348,9 @@ $taskList"""
     } else {
       val atoms =
         if (tasks.nonEmpty) tasks.map(t => toAtom(t.split("\\s+").take(4).mkString("_")))
-        else Seq("init_state", "validate_inputs", "execute_core", "verify_output")
+        else Seq("rfi_market_scan", "sow_spec_lock", "rfp_rfq_bid_eval", "qa_signoff_release")
 
-      val chain = ("step_init" +: atoms :+ "step_verified").distinct
+      val chain = ("rfi_market_scan" +: atoms :+ "deliverable_verified").distinct
       chain.sliding(2).zipWithIndex.map { case (Seq(a, b), idx) =>
         val cap = math.max(2, 12 - idx)
         val loss = 0.04 + (idx * 0.01)
@@ -342,11 +363,16 @@ $taskList"""
     val edgeRegex = """edge\s*\(\s*([a-z0-9_]+)\s*,\s*([a-z0-9_]+)\s*,\s*(\d+)\s*,\s*([\d\.]+)\s*\)\s*\.""".r
     val arr = ujson.Arr()
     for (m <- edgeRegex.findAllMatchIn(facts)) {
+      val from = m.group(1)
+      val to = m.group(2)
+      val cap = m.group(3).toInt
+      val loss = m.group(4).toDouble
       arr.value.append(ujson.Obj(
-        "from" -> m.group(1),
-        "to" -> m.group(2),
-        "capacity" -> m.group(3).toInt,
-        "loss" -> m.group(4).toDouble
+        "from" -> from,
+        "to" -> to,
+        "actionLabel" -> inferActionLabel(from, to),
+        "capacity" -> cap,
+        "loss" -> loss
       ))
     }
     arr
@@ -378,7 +404,7 @@ $taskList"""
 
   def callOllamaForExplanation(prompt: String, facts: String, routes: String, sendStatus: String => Unit): String = {
     val feedbackPrompt =
-      s"""You are writing an assembly and execution manual for a single workflow step.
+      s"""You are writing an assembly, procurement, and execution manual for a single workflow step.
 Step Directive: $prompt
 Generated Prolog Edges (edge(from, to, capacity, variance)):
 $facts
@@ -386,7 +412,7 @@ $facts
 Computed Trealla Prolog Paths & Variance Costs:
 $routes
 
-Write 1 short, plain-English action sentence per transition explaining how to complete that stage safely and within capacity. Do not use markdown, bullet points, asterisks, or code blocks—output plain sentences only."""
+Write 1 short, plain-English action sentence per transition explaining how to complete that procurement, engineering, or inspection gate safely and within capacity. Do not use markdown, bullet points, asterisks, or code blocks—output plain sentences only."""
 
     val payload = ujson.Obj(
       "model" -> "gemma:2b",
@@ -399,25 +425,26 @@ Write 1 short, plain-English action sentence per transition explaining how to co
 
   def generatePdf(targetFile: File, prompt: String, llm: String, prolog: String): Unit = {
     val edgeRegex = """edge\s*\(\s*([a-z0-9_]+)\s*,\s*([a-z0-9_]+)\s*,\s*(\d+)\s*,\s*([\d\.]+)\s*\)\s*\.""".r
-    def humanize(atom: String): String =
-      atom.split("_").filter(_.nonEmpty).map(_.capitalize).mkString(" ")
 
     val edges = edgeRegex.findAllMatchIn(llm).toList
 
     val document = new Document()
     PdfWriter.getInstance(document, new java.io.FileOutputStream(targetFile))
     document.open()
-    document.add(new Paragraph("STEP ASSEMBLY & EXECUTION MANUAL"))
+    document.add(new Paragraph("STEP ASSEMBLY, ACQUISITION & EXECUTION MANUAL"))
     document.add(new Paragraph(s"Directive: $prompt\n\n"))
 
     edges.zipWithIndex.foreach { case (m, idx) =>
       val stepNum = f"${idx + 1}%02d"
-      val fromTitle = humanize(m.group(1))
-      val toTitle = humanize(m.group(2))
+      val fromAtom = m.group(1)
+      val toAtom = m.group(2)
+      val fromTitle = humanizeAtom(fromAtom)
+      val toTitle = humanizeAtom(toAtom)
+      val action = inferActionLabel(fromAtom, toAtom)
       val cap = m.group(3)
       val lossPct = math.round(m.group(4).toDouble * 100)
       document.add(new Paragraph(
-        s"STEP $stepNum: $fromTitle -> $toTitle  [Max Capacity: ${cap}x | Variance: $lossPct%]"
+        s"STEP $stepNum: $fromTitle -> $toTitle ($action)  [Max Capacity: ${cap}x | Variance: $lossPct%]"
       ))
     }
 
