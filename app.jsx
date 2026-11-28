@@ -1,7 +1,62 @@
 import { render } from '@solidjs/web';
 import { createSignal, createMemo, onCleanup, Show, For } from 'solid-js';
 import JSZip from 'jszip';
-import { INITIAL_CATAMARAN_BRANCHES, INITIAL_PIER_BRANCHES } from './data/catamaran.js';
+import {
+  UNIT_MAP,
+  INITIAL_CATAMARAN_BRANCHES,
+  INITIAL_PIER_BRANCHES
+} from './data/catamaran.js';
+
+const CATEGORY_BADGE_STYLES = {
+  Tooling: 'bg-amber-50 text-amber-800 border-amber-200',
+  Materials: 'bg-lime-50 text-lime-800 border-lime-200',
+  Fabrication: 'bg-orange-50 text-orange-800 border-orange-200',
+  'Quality Assurance': 'bg-teal-50 text-teal-800 border-teal-200',
+  QA: 'bg-teal-50 text-teal-800 border-teal-200',
+  Structural: 'bg-stone-100 text-stone-800 border-stone-300',
+  Interior: 'bg-rose-50 text-rose-800 border-rose-200',
+  Electrical: 'bg-sky-50 text-sky-800 border-sky-200',
+  Firmware: 'bg-violet-50 text-violet-800 border-violet-200',
+  Propulsion: 'bg-indigo-50 text-indigo-800 border-indigo-200',
+  Foils: 'bg-cyan-50 text-cyan-800 border-cyan-200',
+  Regulatory: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  'County Law': 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  'State Law': 'bg-teal-50 text-teal-800 border-teal-200',
+  'Federal Law': 'bg-cyan-50 text-cyan-800 border-cyan-200',
+  Survey: 'bg-amber-50 text-amber-800 border-amber-200',
+  Engineering: 'bg-blue-50 text-blue-800 border-blue-200',
+  '3D Scene': 'bg-purple-50 text-purple-800 border-purple-200',
+  Utilities: 'bg-sky-50 text-sky-800 border-sky-200',
+  Equipment: 'bg-indigo-50 text-indigo-800 border-indigo-200'
+};
+
+const TYPE_BADGE_STYLES = {
+  STEP: 'bg-blue-50 text-blue-800 border-blue-200',
+  JSON: 'bg-amber-50 text-amber-800 border-amber-200',
+  CSV: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  GLTF: 'bg-purple-50 text-purple-800 border-purple-200',
+  GLB: 'bg-fuchsia-50 text-fuchsia-800 border-fuchsia-200'
+};
+
+function getCategoryBadgeClass(category) {
+  return CATEGORY_BADGE_STYLES[category] || 'bg-zinc-100 text-zinc-700 border-zinc-200';
+}
+
+function getTypeBadgeClass(type) {
+  return TYPE_BADGE_STYLES[type] || 'bg-zinc-100 text-zinc-800 border-zinc-300';
+}
+
+function formatParamLabel(key) {
+  const tokens = String(key).replace(/([A-Z])/g, ' $1').trim().split(/\s+/);
+  for (let len = Math.min(3, tokens.length - 1); len >= 1; len--) {
+    const suffix = tokens.slice(-len).join('');
+    if (UNIT_MAP[suffix]) {
+      const base = tokens.slice(0, -len).map(w => w[0].toUpperCase() + w.slice(1)).join(' ');
+      return `${base} (${UNIT_MAP[suffix]})`;
+    }
+  }
+  return tokens.map(w => w[0].toUpperCase() + w.slice(1)).join(' ');
+}
 
 function App() {
   const [catBranches, setCatBranches] = createSignal(INITIAL_CATAMARAN_BRANCHES);
@@ -15,13 +70,15 @@ function App() {
   const [modalDomain, setModalDomain] = createSignal(null);
   const [modalParams, setModalParams] = createSignal({});
 
-  // Step-Specific Action Space Topology Poppet Modal state
+  // Step-Specific Action Space Topology Modal state
   const [topologyModalItem, setTopologyModalItem] = createSignal(null);
   const [isTopologyLoading, setIsTopologyLoading] = createSignal(false);
-  const [topologyStatuses, setTopologyStatuses] = createSignal([]);
   const [elapsedSeconds, setElapsedSeconds] = createSignal(0);
   const [pipelineStage, setPipelineStage] = createSignal({ step: 0, label: 'Idle', estimate: '' });
+  const [showRawDebug, setShowRawDebug] = createSignal(false);
+  const [hoveredNode, setHoveredNode] = createSignal(null);
   const [topologyData, setTopologyData] = createSignal({
+    cacheKey: '',
     llmResponse: '',
     explanation: '',
     edges: [],
@@ -31,7 +88,6 @@ function App() {
 
   let timerInterval = null;
   let currentAbortController = null;
-  let statusLogEl = null;
 
   const stopTimer = () => {
     if (timerInterval !== null) {
@@ -64,41 +120,15 @@ function App() {
     setModalParams(prev => ({ ...prev, [key]: value }));
   };
 
-  const appendStatus = (msg) => {
-    const stamp = `${elapsedSeconds().toFixed(1)}s`;
-    setTopologyStatuses(prev => [...prev, `[${stamp}] ${msg}`]);
-    setTimeout(() => {
-      if (statusLogEl) {
-        statusLogEl.scrollTop = statusLogEl.scrollHeight;
-      }
-    }, 0);
-  };
-
   const updateStageFromStatus = (statusText) => {
     if (statusText.startsWith('[4/4]')) {
-      setPipelineStage({
-        step: 4,
-        label: 'Stage 4/4: Compiling PDF & building graph topology...',
-        estimate: 'Finalizing'
-      });
+      setPipelineStage({ step: 4, label: '4/4 Compiling PDF & steps', estimate: 'Finalizing' });
     } else if (statusText.startsWith('[3/4]')) {
-      setPipelineStage({
-        step: 3,
-        label: 'Stage 3/4: Synthesizing operational sequence analysis (Gemma 2B)...',
-        estimate: 'Typically 5–12s'
-      });
+      setPipelineStage({ step: 3, label: '3/4 Synthesizing sequence (Gemma 2B)', estimate: '~5–12 s' });
     } else if (statusText.startsWith('[2/4]')) {
-      setPipelineStage({
-        step: 2,
-        label: 'Stage 2/4: Executing Trealla Prolog (tpl) DP solver...',
-        estimate: 'Usually < 2s'
-      });
+      setPipelineStage({ step: 2, label: '2/4 Solving DP paths (Trealla Prolog)', estimate: '< 2 s' });
     } else if (statusText.startsWith('[1/4]')) {
-      setPipelineStage({
-        step: 1,
-        label: 'Stage 1/4: Generating Prolog AST facts via Gemma 2B...',
-        estimate: 'Typically 5–15s (up to 40s on cold model load)'
-      });
+      setPipelineStage({ step: 1, label: '1/4 Generating edge/4 facts (Gemma 2B)', estimate: '~5–15 s' });
     }
   };
 
@@ -111,14 +141,12 @@ function App() {
     setIsTopologyLoading(false);
     setPipelineStage({
       step: 0,
-      label: 'Request cancelled by user',
-      estimate: `Stopped at ${elapsedSeconds().toFixed(1)}s`
+      label: 'Cancelled',
+      estimate: `${elapsedSeconds().toFixed(1)} s`
     });
-    appendStatus('Request cancelled by user.');
   };
 
-  // Open Topology Poppet Modal & Generate on the fly for the selected step
-  const openTopologyModal = async (item) => {
+  const openTopologyModal = async (item, forceRefresh = false) => {
     if (currentAbortController) {
       currentAbortController.abort();
     }
@@ -130,13 +158,21 @@ function App() {
 
     setElapsedSeconds(0);
     setIsTopologyLoading(true);
+    setShowRawDebug(false);
+    setHoveredNode(null);
     setPipelineStage({
       step: 1,
-      label: 'Stage 1/4: Connecting to Scala backend (/api/stream)...',
-      estimate: 'Typically 5–15s total (up to 40s if Gemma 2B is cold-loading)'
+      label: '1/4 Connecting to solver stream',
+      estimate: '~5–15 s'
     });
-    setTopologyStatuses(['[0.0s] Dispatching POST /api/stream to Scala backend...']);
-    setTopologyData({ llmResponse: '', explanation: '', edges: [], paths: [], prologOutput: '' });
+    setTopologyData({
+      cacheKey: '',
+      llmResponse: '',
+      explanation: '',
+      edges: [],
+      paths: [],
+      prologOutput: ''
+    });
 
     timerInterval = setInterval(() => {
       setElapsedSeconds((Date.now() - startTime) / 1000);
@@ -144,25 +180,26 @@ function App() {
 
     setTopologyModalItem(item);
 
-    const stepPrompt = `Analyze operational action space for step: ${item.branch} (${item.category} - ${item.type}). Key tasks: ${item.tasks.join('; ')}`;
+    const standardContext = item.standardRef ? ` Standard: ${item.standardRef}.` : '';
+    const criteriaContext = item.acceptanceCriteria ? ` Criteria: ${item.acceptanceCriteria}.` : '';
+    const stepPrompt = `Analyze operational action space for step: ${item.branch} (${item.category} - ${item.type}).${standardContext}${criteriaContext} Key tasks: ${(item.tasks || []).join('; ')}`;
 
     try {
       const response = await fetch('/api/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: stepPrompt }),
+        body: JSON.stringify({
+          stepId: item.id,
+          prompt: stepPrompt,
+          tasks: item.tasks || [],
+          parameters: item.parameters || {},
+          forceRefresh
+        }),
         signal: ctrl.signal
       });
 
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status} from /api/stream`);
-      }
-
-      if (!response.body) {
-        throw new Error('ReadableStream not supported by browser response');
-      }
-
-      appendStatus('SSE stream opened. Awaiting pipeline tokens...');
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.body) throw new Error('Stream unavailable');
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -179,22 +216,21 @@ function App() {
         for (const line of lines) {
           if (line.startsWith('data: ')) {
             const data = JSON.parse(line.substring(6));
-            if (data.status) {
-              updateStageFromStatus(data.status);
-              appendStatus(data.status);
-            }
+            if (data.status) updateStageFromStatus(data.status);
             if (data.complete) {
               const edges = data.edges || [];
               setPipelineStage({
                 step: 4,
-                label: `Completed in ${elapsedSeconds().toFixed(1)}s`,
-                estimate: `${edges.length} edges verified`
+                label: data.cached
+                  ? `Cached (${elapsedSeconds().toFixed(1)} s)`
+                  : `Verified (${elapsedSeconds().toFixed(1)} s)`,
+                estimate: `${edges.length} edges`
               });
-              appendStatus(`Topology verified (${edges.length} edges).`);
               setTopologyData({
+                cacheKey: data.cacheKey || '',
                 llmResponse: data.llmResponse || '',
                 explanation: data.explanation || '',
-                edges: edges,
+                edges,
                 paths: data.paths || [],
                 prologOutput: data.prologOutput || ''
               });
@@ -206,10 +242,9 @@ function App() {
       if (err && err.name !== 'AbortError') {
         setPipelineStage({
           step: 0,
-          label: 'Pipeline failed',
+          label: 'Pipeline error',
           estimate: err.message || String(err)
         });
-        appendStatus(`Error: ${err.message || String(err)}`);
       }
     } finally {
       stopTimer();
@@ -225,11 +260,15 @@ function App() {
     }
     stopTimer();
     setIsTopologyLoading(false);
+    setHoveredNode(null);
     setTopologyModalItem(null);
-    setTopologyStatuses([]);
   };
 
-  // Topology Graph Computed Coordinates
+  const humanizeAtom = (atom) =>
+    String(atom || '')
+      .replace(/_/g, ' ')
+      .replace(/\b\w/g, (c) => c.toUpperCase());
+
   const topologyGraphNodes = createMemo(() => {
     const set = new Set();
     const edges = topologyData().edges || [];
@@ -241,17 +280,194 @@ function App() {
   });
 
   const topologyNodeCoords = createMemo(() => {
-    const list = topologyGraphNodes();
+    const nodes = topologyGraphNodes();
+    const edges = topologyData().edges || [];
     const coords = {};
-    const cx = 350, cy = 175, radius = 120;
-    list.forEach((node, idx) => {
-      const angle = (idx / list.length) * 2 * Math.PI;
-      coords[node] = {
-        x: cx + radius * Math.cos(angle),
-        y: cy + radius * Math.sin(angle)
+    if (nodes.length === 0) return coords;
+
+    const inDeg = new Map(nodes.map(n => [n, 0]));
+    const adj = new Map(nodes.map(n => [n, []]));
+    edges.forEach(e => {
+      inDeg.set(e.to, (inDeg.get(e.to) || 0) + 1);
+      adj.get(e.from)?.push(e.to);
+    });
+
+    const layerOf = new Map();
+    const queue = [];
+    inDeg.forEach((deg, n) => {
+      if (deg === 0) {
+        layerOf.set(n, 0);
+        queue.push(n);
+      }
+    });
+
+    while (queue.length > 0) {
+      const curr = queue.shift();
+      const currLayer = layerOf.get(curr) || 0;
+      (adj.get(curr) || []).forEach(nxt => {
+        if ((layerOf.get(nxt) ?? -1) < currLayer + 1) {
+          layerOf.set(nxt, currLayer + 1);
+        }
+        const rem = (inDeg.get(nxt) || 1) - 1;
+        inDeg.set(nxt, rem);
+        if (rem <= 0) queue.push(nxt);
+      });
+    }
+
+    nodes.forEach((n, idx) => {
+      if (!layerOf.has(n)) layerOf.set(n, idx % 4);
+    });
+
+    const columns = new Map();
+    nodes.forEach(n => {
+      const col = layerOf.get(n);
+      if (!columns.has(col)) columns.set(col, []);
+      columns.get(col).push(n);
+    });
+
+    const sortedCols = Array.from(columns.keys()).sort((a, b) => a - b);
+    const width = 760;
+    const height = 250;
+    const padX = 72;
+    const padY = 42;
+    const colSpan = sortedCols.length > 1 ? (width - padX * 2) / (sortedCols.length - 1) : 0;
+
+    sortedCols.forEach((colIdx, ci) => {
+      const colNodes = columns.get(colIdx);
+      const x = sortedCols.length === 1 ? width / 2 : padX + ci * colSpan;
+      const rowSpan = colNodes.length > 1 ? (height - padY * 2) / (colNodes.length - 1) : 0;
+      colNodes.forEach((node, ri) => {
+        const y = colNodes.length === 1 ? height / 2 : padY + ri * rowSpan;
+        coords[node] = { x, y, layer: colIdx };
+      });
+    });
+
+    return coords;
+  });
+
+  const hoveredNodeDetails = createMemo(() => {
+    const node = hoveredNode();
+    if (!node) return null;
+    const edges = topologyData().edges || [];
+    return {
+      atom: node,
+      title: humanizeAtom(node),
+      incoming: edges.filter(e => e.to === node),
+      outgoing: edges.filter(e => e.from === node)
+    };
+  });
+
+  const overviewBullets = createMemo(() => {
+    const raw = topologyData().explanation || '';
+    if (!raw.trim()) return [];
+    return raw
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/[#*`>-]+/g, ' ')
+      .split(/(?<=[.!?])\s+|\n+/)
+      .map(s => s.replace(/\s+/g, ' ').trim())
+      .filter(s => s.length > 18 && !/^edge\s*\(/i.test(s))
+      .slice(0, 3);
+  });
+
+  const orderedManualSteps = createMemo(() => {
+    const data = topologyData();
+    const edges = data.edges || [];
+    if (edges.length === 0) return [];
+
+    const item = topologyModalItem();
+    const itemTasks = (item && item.tasks) ? item.tasks : [];
+
+    const rawSentences = (data.explanation || '')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/[#*`>-]+/g, ' ')
+      .split(/(?<=[.!?])\s+|\n+/)
+      .map((s) => s.replace(/\s+/g, ' ').trim())
+      .filter((s) => s.length > 18 && !/^edge\s*\(/i.test(s));
+
+    const inDegree = new Map();
+    const adj = new Map();
+    edges.forEach((e) => {
+      if (!inDegree.has(e.from)) inDegree.set(e.from, 0);
+      if (!inDegree.has(e.to)) inDegree.set(e.to, 0);
+      inDegree.set(e.to, inDegree.get(e.to) + 1);
+      if (!adj.has(e.from)) adj.set(e.from, []);
+      adj.get(e.from).push(e);
+    });
+
+    const queue = [];
+    inDegree.forEach((deg, node) => {
+      if (deg === 0) queue.push(node);
+    });
+
+    const orderedEdges = [];
+    const visitedNodes = new Set();
+
+    while (queue.length > 0) {
+      const curr = queue.shift();
+      visitedNodes.add(curr);
+      const outgoing = adj.get(curr) || [];
+      outgoing.forEach((edge) => {
+        orderedEdges.push(edge);
+        const nextDeg = (inDegree.get(edge.to) || 1) - 1;
+        inDegree.set(edge.to, nextDeg);
+        if (nextDeg <= 0 && !visitedNodes.has(edge.to)) {
+          queue.push(edge.to);
+        }
+      });
+    }
+
+    edges.forEach((e) => {
+      if (!orderedEdges.includes(e)) orderedEdges.push(e);
+    });
+
+    const bestPathNodes =
+      data.paths && data.paths.length > 0 && Array.isArray(data.paths[0].path)
+        ? data.paths[0].path
+        : [];
+    const optimalEdgeSet = new Set();
+    for (let i = 0; i < bestPathNodes.length - 1; i++) {
+      optimalEdgeSet.add(`${bestPathNodes[i]}->${bestPathNodes[i + 1]}`);
+    }
+
+    const outgoingCount = {};
+    orderedEdges.forEach((e) => {
+      outgoingCount[e.from] = (outgoingCount[e.from] || 0) + 1;
+    });
+
+    return orderedEdges.map((edge, idx) => {
+      const fromTitle = humanizeAtom(edge.from);
+      const toTitle = humanizeAtom(edge.to);
+      const isParallel = (outgoingCount[edge.from] || 0) > 1;
+      const isCritical = optimalEdgeSet.has(`${edge.from}->${edge.to}`);
+      const lossPct = Math.round((Number(edge.loss) || 0) * 100);
+
+      const pairedNote =
+        rawSentences[idx] ||
+        (itemTasks.length > 0 ? itemTasks[idx % itemTasks.length] : '');
+
+      const checklist = [
+        `Verify ${fromTitle} complete (cap: ${edge.capacity} units/cyc).`,
+        pairedNote ? pairedNote.replace(/\.$/, '') + '.' : `Advance ${fromTitle} to ${toTitle}.`,
+        lossPct >= 10
+          ? `Variance ${lossPct}% (elevated): verify tolerances before lock.`
+          : isParallel
+          ? `Variance ${lossPct}% · parallel track from ${fromTitle}.`
+          : `Variance ${lossPct}% · nominal tolerance.`
+      ];
+
+      return {
+        stepNum: String(idx + 1).padStart(2, '0'),
+        fromAtom: edge.from,
+        toAtom: edge.to,
+        fromTitle,
+        toTitle,
+        capacity: edge.capacity,
+        lossPct,
+        isParallel,
+        isCritical,
+        checklist
       };
     });
-    return coords;
   });
 
   const progressBarPercent = () => {
@@ -261,10 +477,10 @@ function App() {
 
   const downloadTemplateFile = (item) => {
     const paramSummary = Object.entries(modalParams())
-      .map(([k, v]) => `  - ${k}: ${v}`)
+      .map(([k, v]) => `  - ${formatParamLabel(k)}: ${v}`)
       .join('\n');
 
-    const fileContent = `=== DESIGN SPECIFICATION & BUILD PARAMETERS TEMPLATE ===\nArtifact: ${item.name}\nCategory: ${item.category}\nType: ${item.type}\nTimestamp: ${new Date().toISOString()}\n\nConfigured Parameters:\n${paramSummary}\n\n[SVG / PDF TEMPLATE VECTOR DATA]\n<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">\n  <rect width="100%" height="100%" fill="#ffffff"/>\n  <text x="50" y="50" font-family="monospace" font-size="20" font-weight="bold">TEMPLATE: ${item.name}</text>\n  <text x="50" y="90" font-family="monospace" font-size="14" fill="#333333">Parameters Applied:</text>\n  ${Object.entries(modalParams()).map(([k, v], i) => `<text x="70" y="${130 + (i * 30)}" font-family="monospace" font-size="12" fill="#555555">${k} = ${v}</text>`).join('\n  ')}\n</svg>`;
+    const fileContent = `=== SPECIFICATION TEMPLATE ===\nArtifact: ${item.name}\nStandard: ${item.standardRef || 'N/A'}\nCriteria: ${item.acceptanceCriteria || 'N/A'}\nTimestamp: ${new Date().toISOString()}\n\nParameters:\n${paramSummary}\n\n<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">\n  <rect width="100%" height="100%" fill="#ffffff"/>\n  <text x="50" y="50" font-family="monospace" font-size="18" font-weight="bold">${item.name}</text>\n  ${Object.entries(modalParams()).map(([k, v], i) => `<text x="50" y="${90 + (i * 26)}" font-family="monospace" font-size="12" fill="#333333">${formatParamLabel(k)}: ${v}</text>`).join('\n  ')}\n</svg>`;
 
     const blob = new Blob([fileContent], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -275,164 +491,89 @@ function App() {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    setGlobalProgress(`Downloaded template for ${item.name}`);
+    setGlobalProgress(`Exported template_${item.name}.svg`);
   };
 
   const generateIncompleteManualPdf = async () => {
     setIsCompiling(true);
-    setCompileProgressText('Initializing assembly manual compilation engine...');
+    setCompileProgressText('Compiling assembly manual...');
 
-    await new Promise(r => setTimeout(r, 200));
-    setCompileProgressText('Assembling chapters and steps...');
+    await new Promise(r => setTimeout(r, 150));
 
     const contentBody = [
-      { text: 'MARINE ASSEMBLY & COMPLIANCE MANUAL (INCOMPLETE DRAFT)', fontSize: 18, bold: true, alignment: 'center', margin: [0, 0, 0, 4] },
-      { text: 'PICTORIAL ASSEMBLY & MUNICIPAL PROTOCOLS', fontSize: 10, bold: true, color: '#555', alignment: 'center', margin: [0, 0, 0, 15] },
-      { text: `Generated Timestamp: ${new Date().toISOString()}`, fontSize: 8, color: '#777', alignment: 'center', margin: [0, 0, 0, 20] },
-      { canvas: [{ type: 'line', x1: 0, y1: 0, x2: 515, y2: 0, lineWidth: 1.5, lineColor: '#111' }], margin: [0, 0, 0, 20] },
-      { text: 'SECTION 1: ELECTRIC CATAMARAN ASSEMBLY', fontSize: 14, bold: true, margin: [0, 0, 0, 10] }
+      { text: 'MARINE ASSEMBLY & COMPLIANCE MANUAL', fontSize: 16, bold: true, margin: [0, 0, 0, 4] },
+      { text: `Generated: ${new Date().toISOString()}`, fontSize: 8, color: '#666', margin: [0, 0, 0, 14] },
+      { text: '1. ELECTRIC CATAMARAN MANUFACTURING', fontSize: 12, bold: true, margin: [0, 0, 0, 8] }
     ];
 
-    await new Promise(r => setTimeout(r, 200));
-    setCompileProgressText('Formatting Electric Catamaran sequential chapters...');
+    const appendBranchesToPdf = (branches) => {
+      branches.forEach((b, idx) => {
+        const isUploaded = b.status === 'Uploaded & Verified';
+        const stepNum = `0${idx + 1}`.slice(-2);
 
-    catBranches().forEach((b, idx) => {
-      const isUploaded = b.status === 'Uploaded & Verified';
-      const stepNum = `0${idx + 1}`.slice(-2);
-
-      contentBody.push({
-        table: {
-          widths: [45, '*'],
-          body: [
-            [
-              { text: `STEP\n${stepNum}`, fontSize: 12, bold: true, alignment: 'center', fillColor: '#111', color: '#fff', margin: [4, 12, 4, 12] },
-              {
-                stack: [
-                  { text: `${b.branch.toUpperCase()}`, fontSize: 11, bold: true, color: '#111', margin: [0, 0, 0, 2] },
-                  { text: `File: ${b.name} | Type: ${b.type} | Category: ${b.category}`, fontSize: 8, color: '#555', margin: [0, 0, 0, 6] },
-                  {
-                    text: b.tasks.map((t, ti) => `  [${ti + 1}] ${t}`).join('\n'),
-                    fontSize: 8,
-                    font: 'Helvetica',
-                    color: '#222',
-                    margin: [0, 0, 0, 6]
-                  },
-                  isUploaded ? {
-                    text: `[VERIFIED ARTIFACT LOADED]\n${b.content.substring(0, 140)}...`,
-                    fontSize: 7,
-                    font: 'Courier',
-                    color: '#065f46',
-                    fillColor: '#ecfdf5',
-                    margin: [0, 2, 0, 0]
-                  } : {
-                    text: `[PENDING ARTIFACT]\nDownload template, configure parameters, and upload. Task focus: ${b.tasks[0]}`,
-                    fontSize: 8,
-                    bold: true,
-                    color: '#991b1b',
-                    fillColor: '#fef2f2',
-                    margin: [0, 2, 0, 0]
-                  }
-                ],
-                margin: [8, 6, 8, 6]
-              }
+        contentBody.push({
+          table: {
+            widths: [40, '*'],
+            body: [
+              [
+                { text: stepNum, fontSize: 12, bold: true, alignment: 'center', fillColor: '#18181b', color: '#fff', margin: [4, 10, 4, 10] },
+                {
+                  stack: [
+                    { text: b.branch, fontSize: 10, bold: true, color: '#111', margin: [0, 0, 0, 2] },
+                    { text: `${b.standardRef || b.category} · ${b.type}`, fontSize: 8, color: '#555', margin: [0, 0, 0, 4] },
+                    {
+                      text: b.tasks.map((t, ti) => `${ti + 1}. ${t}`).join('\n'),
+                      fontSize: 8,
+                      color: '#222',
+                      margin: [0, 0, 0, 4]
+                    },
+                    isUploaded ? {
+                      text: `VERIFIED: ${b.name}`,
+                      fontSize: 7,
+                      color: '#065f46'
+                    } : {
+                      text: `PENDING: ${b.name}`,
+                      fontSize: 7,
+                      color: '#991b1b'
+                    }
+                  ],
+                  margin: [6, 5, 6, 5]
+                }
+              ]
             ]
-          ]
-        },
-        layout: {
-          hLineWidth: () => 1,
-          vLineWidth: () => 1,
-          hLineColor: () => '#d4d4d8',
-          vLineColor: () => '#d4d4d8',
-          paddingLeft: () => 0,
-          paddingRight: () => 0,
-          paddingTop: () => 0,
-          paddingBottom: () => 0
-        },
-        margin: [0, 0, 0, 12]
+          },
+          layout: {
+            hLineWidth: () => 0.75,
+            vLineWidth: () => 0.75,
+            hLineColor: () => '#d4d4d8',
+            vLineColor: () => '#d4d4d8',
+            paddingLeft: () => 0,
+            paddingRight: () => 0,
+            paddingTop: () => 0,
+            paddingBottom: () => 0
+          },
+          margin: [0, 0, 0, 8]
+        });
       });
-    });
+    };
 
-    await new Promise(r => setTimeout(r, 200));
-    setCompileProgressText('Formatting Pier & Boathouse municipal chapters...');
-
-    contentBody.push({ text: 'SECTION 2: PIER & BOATHOUSE MUNICIPAL OPERATIONS', fontSize: 14, bold: true, margin: [0, 20, 0, 10] });
-
-    pierBranches().forEach((b, idx) => {
-      const isUploaded = b.status === 'Uploaded & Verified';
-      const stepNum = `0${idx + 1}`.slice(-2);
-
-      contentBody.push({
-        table: {
-          widths: [45, '*'],
-          body: [
-            [
-              { text: `STEP\n${stepNum}`, fontSize: 12, bold: true, alignment: 'center', fillColor: '#111', color: '#fff', margin: [4, 12, 4, 12] },
-              {
-                stack: [
-                  { text: `${b.branch.toUpperCase()}`, fontSize: 11, bold: true, color: '#111', margin: [0, 0, 0, 2] },
-                  { text: `File: ${b.name} | Type: ${b.type} | Category: ${b.category}`, fontSize: 8, color: '#555', margin: [0, 0, 0, 6] },
-                  {
-                    text: b.tasks.map((t, ti) => `  [${ti + 1}] ${t}`).join('\n'),
-                    fontSize: 8,
-                    font: 'Helvetica',
-                    color: '#222',
-                    margin: [0, 0, 0, 6]
-                  },
-                  isUploaded ? {
-                    text: `[VERIFIED ARTIFACT LOADED]\n${b.content.substring(0, 140)}...`,
-                    fontSize: 7,
-                    font: 'Courier',
-                    color: '#065f46',
-                    fillColor: '#ecfdf5',
-                    margin: [0, 2, 0, 0]
-                  } : {
-                    text: `[PENDING ARTIFACT]\nDownload template, configure parameters, and upload. Task focus: ${b.tasks[0]}`,
-                    fontSize: 8,
-                    bold: true,
-                    color: '#991b1b',
-                    fillColor: '#fef2f2',
-                    margin: [0, 2, 0, 0]
-                  }
-                ],
-                margin: [8, 6, 8, 6]
-              }
-            ]
-          ]
-        },
-        layout: {
-          hLineWidth: () => 1,
-          vLineWidth: () => 1,
-          hLineColor: () => '#d4d4d8',
-          vLineColor: () => '#d4d4d8',
-          paddingLeft: () => 0,
-          paddingRight: () => 0,
-          paddingTop: () => 0,
-          paddingBottom: () => 0
-        },
-        margin: [0, 0, 0, 12]
-      });
-    });
-
-    await new Promise(r => setTimeout(r, 200));
-    setCompileProgressText('Triggering PDF download...');
+    appendBranchesToPdf(catBranches());
+    contentBody.push({ text: '2. PIER & BOATHOUSE OPERATIONS', fontSize: 12, bold: true, margin: [0, 14, 0, 8] });
+    appendBranchesToPdf(pierBranches());
 
     const docDefinition = {
       content: contentBody,
-      styles: { header: { fontSize: 18, bold: true } },
       defaultStyle: { font: 'Helvetica' }
     };
 
     if (typeof window !== 'undefined' && window.pdfMake) {
       try {
-        window.pdfMake.createPdf(docDefinition).download('incomplete_marine_assembly_manual.pdf');
+        window.pdfMake.createPdf(docDefinition).download('marine_compliance_manual.pdf');
       } catch (err) {
-        console.error('pdfMake download error:', err);
+        console.error('pdfMake error:', err);
       }
-    } else {
-      console.error('pdfMake is not loaded in the global window context.');
     }
 
-    await new Promise(r => setTimeout(r, 200));
     setIsCompiling(false);
     setCompileProgressText('');
   };
@@ -444,44 +585,37 @@ function App() {
     const reader = new FileReader();
     reader.onload = (event) => {
       const fileContent = event.target.result;
-      if (domain === 'catamaran') {
-        setCatBranches(catBranches().map(b => b.id === id ? {
-          ...b,
-          name: file.name,
-          content: fileContent,
-          status: 'Uploaded & Verified'
-        } : b));
-      } else {
-        setPierBranches(pierBranches().map(b => b.id === id ? {
-          ...b,
-          name: file.name,
-          content: fileContent,
-          status: 'Uploaded & Verified'
-        } : b));
-      }
+      const updater = prev => prev.map(b => b.id === id ? {
+        ...b,
+        name: file.name,
+        content: fileContent,
+        status: 'Uploaded & Verified'
+      } : b);
+      if (domain === 'catamaran') setCatBranches(updater);
+      else setPierBranches(updater);
     };
     reader.readAsText(file);
   };
 
   const downloadZip = async () => {
     const zip = new JSZip();
-    const catFolder = zip.folder("catamaran_detailed_artifacts");
-    catBranches().forEach((b) => {
-      catFolder.file(b.name, b.content);
-      catFolder.file(`${b.name}.instructions.txt`, `DETAILED TASK BREAKDOWN:\n${b.tasks.join('\n')}`);
-    });
-
-    const pierFolder = zip.folder("pier_detailed_artifacts");
-    pierBranches().forEach((b) => {
-      pierFolder.file(b.name, b.content);
-      pierFolder.file(`${b.name}.instructions.txt`, `DETAILED TASK BREAKDOWN:\n${b.tasks.join('\n')}`);
-    });
+    const packFolder = (folder, list) => {
+      list.forEach((b) => {
+        folder.file(b.name, b.content);
+        folder.file(
+          `${b.name}.instructions.txt`,
+          `STANDARD: ${b.standardRef || 'N/A'}\nCRITERIA: ${b.acceptanceCriteria || 'N/A'}\n\nTASKS:\n${b.tasks.map((t, i) => `${i + 1}. ${t}`).join('\n')}`
+        );
+      });
+    };
+    packFolder(zip.folder('catamaran_artifacts'), catBranches());
+    packFolder(zip.folder('pier_artifacts'), pierBranches());
 
     const content = await zip.generateAsync({ type: 'blob' });
     const url = URL.createObjectURL(content);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'comprehensive_marine_package.zip';
+    a.download = 'marine_compliance_package.zip';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -493,30 +627,140 @@ function App() {
     return Math.round((uploaded / branches.length) * 100);
   };
 
+  const renderBranchCard = (domain, b) => {
+    const isUploaded = b.status === 'Uploaded & Verified';
+    const primaryStd = b.standardRef ? b.standardRef.split('/')[0].trim() : '';
+    const paramCount = Object.keys(b.parameters || {}).length;
+
+    return (
+      <div class="border-l-2 border-zinc-200 hover:border-zinc-900 pl-3.5 pr-2 py-3.5 transition group bg-zinc-50/70 hover:bg-zinc-100/70 rounded-r-lg">
+        <div class="grid grid-cols-1 sm:grid-cols-[12.5rem_minmax(0,1fr)_auto] items-center gap-3">
+          {/* Columnarly Aligned Badges */}
+          <div
+            onClick={() => openModal(domain, b)}
+            class="grid grid-cols-[7.75rem_3.75rem] items-center gap-1.5 cursor-pointer flex-shrink-0"
+          >
+            <span
+              title={b.category}
+              class={`text-[9px] uppercase tracking-wider font-mono px-1.5 py-1 rounded border text-center truncate ${getCategoryBadgeClass(b.category)}`}
+            >
+              {b.category}
+            </span>
+            <span
+              title={b.type}
+              class={`text-[9px] uppercase tracking-wider font-mono px-1.5 py-1 rounded border text-center truncate ${getTypeBadgeClass(b.type)}`}
+            >
+              {b.type}
+            </span>
+          </div>
+
+          {/* Step Title & Primary Standard */}
+          <div class="min-w-0 cursor-pointer space-y-0.5" onClick={() => openModal(domain, b)}>
+            <div class="text-xs font-mono font-semibold text-zinc-800 group-hover:text-zinc-950 truncate">
+              {b.branch}
+            </div>
+            <Show when={primaryStd}>
+              <div class="text-[10px] font-mono text-zinc-500 truncate">
+                {primaryStd}
+              </div>
+            </Show>
+          </div>
+
+          {/* Action Controls */}
+          <div class="flex items-center gap-1.5 flex-shrink-0">
+            <button
+              type="button"
+              onClick={() => openTopologyModal(b)}
+              class="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-2.5 py-1.5 rounded text-[11px] font-medium transition cursor-pointer"
+            >
+              ⚡ Actions
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openModal(domain, b)}
+              title={`Edit ${paramCount} parameters`}
+              aria-label={`Edit ${paramCount} parameters`}
+              class="inline-flex items-center gap-1 border border-zinc-200 hover:border-zinc-300 text-zinc-700 hover:text-zinc-950 px-2 py-1.5 rounded text-[11px] font-mono transition bg-white cursor-pointer"
+            >
+              <svg class="w-3.5 h-3.5 text-zinc-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="4" y1="21" x2="4" y2="14" />
+                <line x1="4" y1="10" x2="4" y2="3" />
+                <line x1="12" y1="21" x2="12" y2="12" />
+                <line x1="12" y1="8" x2="12" y2="3" />
+                <line x1="20" y1="21" x2="20" y2="16" />
+                <line x1="20" y1="12" x2="20" y2="3" />
+                <line x1="2" y1="14" x2="6" y2="14" />
+                <line x1="10" y1="8" x2="14" y2="8" />
+                <line x1="18" y1="16" x2="22" y2="16" />
+              </svg>
+              <span>{paramCount}</span>
+            </button>
+
+            <label
+              title={isUploaded ? `Verified: ${b.name} (click to replace)` : 'Upload verification file'}
+              aria-label={isUploaded ? `Verified: ${b.name}` : 'Upload verification file'}
+              class={
+                isUploaded
+                  ? 'cursor-pointer inline-flex items-center justify-center border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 p-2 rounded transition'
+                  : 'cursor-pointer inline-flex items-center justify-center border border-zinc-200 hover:border-zinc-300 bg-white text-zinc-700 hover:text-zinc-950 p-2 rounded transition'
+              }
+            >
+              <Show
+                when={isUploaded}
+                fallback={
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="17 8 12 3 7 8" />
+                    <line x1="12" y1="3" x2="12" y2="15" />
+                  </svg>
+                }
+              >
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+              </Show>
+              <input type="file" onChange={(e) => handleFileUpload(domain, b.id, e)} class="hidden" />
+            </label>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return (
-    <div class="min-h-screen bg-white text-zinc-900 font-sans antialiased selection:bg-zinc-950 selection:text-white pb-20 relative">
+    <div class="min-h-screen bg-white text-zinc-900 font-sans antialiased selection:bg-zinc-950 selection:text-white pb-16 relative">
 
       {/* Parameter Configuration Modal */}
       <Show when={modalItem()}>
-        <div class="fixed inset-0 bg-zinc-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-6">
-          <div class="bg-white border border-zinc-200 rounded-lg p-6 max-w-lg w-full shadow-xl space-y-5">
+        <div class="fixed inset-0 bg-zinc-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+          <div class="bg-white border border-zinc-200 rounded-lg p-5 max-w-lg w-full shadow-xl space-y-4">
             <div class="flex items-center justify-between border-b border-zinc-100 pb-3">
               <div>
-                <span class="text-[9px] uppercase tracking-wider font-mono bg-zinc-900 text-white px-1.5 py-0.5 rounded mr-2">{modalItem().type}</span>
+                <span class={`text-[9px] uppercase tracking-wider font-mono px-1.5 py-0.5 rounded border mr-2 ${getTypeBadgeClass(modalItem().type)}`}>{modalItem().type}</span>
                 <h3 class="text-sm font-semibold text-zinc-900 inline">{modalItem().branch}</h3>
               </div>
-              <button type="button" onClick={closeModal} class="text-zinc-400 hover:text-zinc-700 text-xs font-mono">✕</button>
+              <button type="button" onClick={closeModal} class="text-zinc-400 hover:text-zinc-700 text-xs font-mono cursor-pointer">✕</button>
             </div>
 
-            <p class="text-xs text-zinc-600">
-              Configure your build parameters and design decisions below, then click <strong>Download Template</strong> to export the serialized template file for filing and verification.
-            </p>
+            <Show when={modalItem().standardRef || modalItem().acceptanceCriteria}>
+              <div class="bg-zinc-50 border border-zinc-200 rounded p-2.5 text-[11px] space-y-1 text-zinc-600">
+                <Show when={modalItem().standardRef}>
+                  <div><span class="font-mono font-semibold text-zinc-700">Standard:</span> {modalItem().standardRef}</div>
+                </Show>
+                <Show when={modalItem().acceptanceCriteria}>
+                  <div><span class="font-mono font-semibold text-zinc-700">Criteria:</span> {modalItem().acceptanceCriteria}</div>
+                </Show>
+              </div>
+            </Show>
 
-            <div class="space-y-3 max-h-60 overflow-y-auto pr-1">
+            <div class="space-y-2.5 max-h-64 overflow-y-auto pr-1">
               <For each={Object.keys(modalParams())}>
                 {(paramKey) => (
                   <div>
-                    <label class="block text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1">{paramKey}</label>
+                    <label class="block text-[10px] font-mono text-zinc-600 mb-1">
+                      {formatParamLabel(paramKey)}
+                    </label>
                     <input
                       type="text"
                       value={modalParams()[paramKey]}
@@ -532,13 +776,13 @@ function App() {
               <button
                 type="button"
                 onClick={closeModal}
-                class="border border-zinc-300 text-zinc-700 text-xs font-medium px-3.5 py-1.5 rounded hover:bg-zinc-50 transition">
+                class="border border-zinc-300 text-zinc-700 text-xs font-medium px-3.5 py-1.5 rounded hover:bg-zinc-50 transition cursor-pointer">
                 Close
               </button>
               <button
                 type="button"
                 onClick={() => downloadTemplateFile(modalItem())}
-                class="bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium px-4 py-1.5 rounded transition">
+                class="bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium px-4 py-1.5 rounded transition cursor-pointer">
                 Download Template
               </button>
             </div>
@@ -546,185 +790,312 @@ function App() {
         </div>
       </Show>
 
-      {/* Step Action Space Topology Poppet Modal */}
+      {/* Step Action Space Topology Modal */}
       <Show when={topologyModalItem()}>
-        <div class="fixed inset-0 bg-zinc-900/70 backdrop-blur-xs z-50 flex items-center justify-center p-6">
-          <div class="bg-white border border-zinc-200 rounded-xl p-6 max-w-3xl w-full shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto custom-scrollbar">
+        <div class="fixed inset-0 bg-zinc-900/70 backdrop-blur-xs z-50 flex items-center justify-center p-3 sm:p-5">
+          <div class="bg-white border border-zinc-200 rounded-xl p-5 max-w-4xl w-full shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto custom-scrollbar">
 
-            <div class="flex items-center justify-between border-b border-zinc-100 pb-4">
-              <div>
-                <span class="text-[9px] uppercase tracking-wider font-mono bg-indigo-600 text-white px-2 py-0.5 rounded mr-2">Action Space Topology</span>
-                <h3 class="text-base font-semibold text-zinc-900 inline">{topologyModalItem().branch}</h3>
-                <p class="text-xs text-zinc-500 mt-0.5">Dynamic Gemma 2B & Trealla Prolog verification generated for this step.</p>
+            {/* Header */}
+            <div class="flex items-start justify-between gap-3 border-b border-zinc-100 pb-3">
+              <div class="min-w-0 space-y-0.5">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="text-[9px] uppercase tracking-wider font-mono bg-indigo-600 text-white px-2 py-0.5 rounded">
+                    Action Topology
+                  </span>
+                  <span class="text-[10px] font-mono text-zinc-500">
+                    {topologyModalItem().standardRef || topologyModalItem().category} · {topologyModalItem().type}
+                  </span>
+                </div>
+                <h3 class="text-base font-semibold text-zinc-900 truncate">{topologyModalItem().branch}</h3>
+                <Show when={topologyModalItem().acceptanceCriteria}>
+                  <div class="text-[11px] text-zinc-600">
+                    <span class="font-mono text-zinc-500">Criteria:</span> {topologyModalItem().acceptanceCriteria}
+                  </div>
+                </Show>
               </div>
-              <button type="button" onClick={closeTopologyModal} class="text-zinc-400 hover:text-zinc-700 text-sm font-mono p-1 cursor-pointer">✕</button>
+
+              <div class="flex items-center gap-2 flex-shrink-0">
+                <span class="font-mono text-[11px] font-semibold text-zinc-700 bg-zinc-100 border border-zinc-200 px-2.5 py-1 rounded">
+                  {elapsedSeconds().toFixed(1)} s
+                </span>
+                <Show
+                  when={isTopologyLoading()}
+                  fallback={
+                    <button
+                      type="button"
+                      onClick={() => openTopologyModal(topologyModalItem(), true)}
+                      class="text-[11px] font-mono text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1 rounded cursor-pointer transition"
+                    >
+                      ↻ Regenerate
+                    </button>
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={cancelTopologyRequest}
+                    class="text-[11px] font-mono text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1 rounded cursor-pointer transition"
+                  >
+                    Cancel
+                  </button>
+                </Show>
+                <button
+                  type="button"
+                  onClick={closeTopologyModal}
+                  class="text-zinc-400 hover:text-zinc-800 text-sm font-mono px-2 py-1 cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
             </div>
 
-            {/* Live Progress Bar, Elapsed Timer & ETA */}
-            <div class="bg-zinc-50 border border-zinc-200 rounded-lg p-3.5 space-y-2.5">
-              <div class="flex items-center justify-between text-xs">
-                <div class="flex items-center gap-2 font-medium text-zinc-800">
-                  <Show
-                    when={isTopologyLoading()}
-                    fallback={<span class="w-2 h-2 rounded-full bg-emerald-500"></span>}
-                  >
-                    <span class="w-2.5 h-2.5 rounded-full bg-indigo-600 animate-ping"></span>
-                  </Show>
-                  <span>{pipelineStage().label}</span>
-                </div>
-                <span class="font-mono text-xs font-semibold text-zinc-700 bg-white border border-zinc-200 px-2 py-0.5 rounded">
-                  Elapsed: {elapsedSeconds().toFixed(1)}s
-                </span>
+            {/* Progress Bar */}
+            <div class="space-y-1">
+              <div class="flex items-center justify-between text-[11px] font-mono text-zinc-500">
+                <span>{pipelineStage().label}</span>
+                <span>{pipelineStage().estimate}</span>
               </div>
-
-              {/* 4-Stage Progress Bar */}
-              <div class="w-full bg-zinc-200 h-1.5 rounded-full overflow-hidden">
+              <div class="w-full bg-zinc-100 h-1 rounded-full overflow-hidden">
                 <div
                   class={isTopologyLoading() ? 'h-full bg-indigo-600 animate-pulse transition-all duration-300' : 'h-full bg-emerald-600 transition-all duration-300'}
                   style={`width: ${progressBarPercent()}%`}
                 ></div>
               </div>
+            </div>
 
-              <div class="flex items-center justify-between text-[11px] text-zinc-500 font-mono">
-                <span>{pipelineStage().estimate}</span>
-                <Show when={isTopologyLoading()}>
+            {/* Interactive Hoverable SVG Graph Topology */}
+            <div class="relative w-full h-64 bg-zinc-950 rounded-lg border border-zinc-800 overflow-hidden">
+              <div class="absolute top-2.5 left-3 z-10 pointer-events-none">
+                <span class="text-[10px] font-mono text-zinc-400 bg-zinc-900/90 border border-zinc-800 px-2 py-0.5 rounded">
+                  State DAG ({topologyGraphNodes().length} nodes · {topologyData().edges.length} edges) — hover node
+                </span>
+              </div>
+
+              {/* Hover Node Inspector */}
+              <Show when={hoveredNodeDetails()}>
+                {(info) => (
+                  <div class="absolute top-2.5 right-3 z-20 w-64 bg-zinc-900/95 border border-indigo-500/60 rounded-lg p-2.5 shadow-xl text-left pointer-events-none space-y-1.5">
+                    <div>
+                      <div class="text-xs font-semibold text-white leading-snug">{info().title}</div>
+                      <div class="text-[10px] font-mono text-zinc-400">{info().atom}</div>
+                    </div>
+                    <Show when={info().incoming.length > 0}>
+                      <div class="space-y-0.5 pt-1 border-t border-zinc-800">
+                        <div class="text-[9px] font-mono text-zinc-400">In ({info().incoming.length})</div>
+                        <For each={info().incoming}>
+                          {(e) => (
+                            <div class="text-[10px] font-mono text-zinc-200 flex justify-between gap-2">
+                              <span class="truncate">← {humanizeAtom(e.from)}</span>
+                              <span class="text-zinc-400 flex-shrink-0">{e.capacity} u/cyc · {Math.round(e.loss * 100)}%</span>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                    <Show when={info().outgoing.length > 0}>
+                      <div class="space-y-0.5 pt-1 border-t border-zinc-800">
+                        <div class="text-[9px] font-mono text-zinc-400">Out ({info().outgoing.length})</div>
+                        <For each={info().outgoing}>
+                          {(e) => (
+                            <div class="text-[10px] font-mono text-emerald-300 flex justify-between gap-2">
+                              <span class="truncate">→ {humanizeAtom(e.to)}</span>
+                              <span class="text-zinc-400 flex-shrink-0">{e.capacity} u/cyc · {Math.round(e.loss * 100)}%</span>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                )}
+              </Show>
+
+              <svg class="w-full h-full" viewBox="0 0 760 250" onMouseLeave={() => setHoveredNode(null)}>
+                <defs>
+                  <marker id="arrow-default" viewBox="0 0 10 10" refX="25" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                    <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#52525b" />
+                  </marker>
+                  <marker id="arrow-active" viewBox="0 0 10 10" refX="25" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                    <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#818cf8" />
+                  </marker>
+                </defs>
+
+                <Show
+                  when={topologyGraphNodes().length > 0}
+                  fallback={
+                    <text x="50%" y="50%" fill="#a1a1aa" dominant-baseline="middle" text-anchor="middle" font-size="11" font-family="monospace">
+                      {isTopologyLoading()
+                        ? `Solving DAG (${elapsedSeconds().toFixed(1)} s)...`
+                        : 'No transitions returned.'}
+                    </text>
+                  }
+                >
+                  <For each={topologyData().edges}>
+                    {(e) => {
+                      const coords = topologyNodeCoords();
+                      const p1 = coords[e.from] || { x: 100, y: 100 };
+                      const p2 = coords[e.to] || { x: 300, y: 180 };
+                      const active = hoveredNode();
+                      const isConnected = active && (e.from === active || e.to === active);
+                      const isDimmed = active && !isConnected;
+                      return (
+                        <g style={`opacity: ${isDimmed ? 0.18 : 1}; transition: opacity 120ms ease;`}>
+                          <line
+                            x1={p1.x}
+                            y1={p1.y}
+                            x2={p2.x}
+                            y2={p2.y}
+                            stroke={isConnected ? '#818cf8' : '#3f3f46'}
+                            stroke-width={isConnected ? '2' : '1.5'}
+                            marker-end={isConnected ? 'url(#arrow-active)' : 'url(#arrow-default)'}
+                          />
+                          <text
+                            x={(p1.x + p2.x) / 2}
+                            y={(p1.y + p2.y) / 2 - 5}
+                            fill={isConnected ? '#c7d2fe' : '#71717a'}
+                            font-size="8.5"
+                            font-family="monospace"
+                            text-anchor="middle"
+                          >
+                            {e.capacity} u/cyc · {Math.round(e.loss * 100)}%
+                          </text>
+                        </g>
+                      );
+                    }}
+                  </For>
+
+                  <For each={topologyGraphNodes()}>
+                    {(node) => {
+                      const pt = topologyNodeCoords()[node] || { x: 100, y: 100 };
+                      const active = hoveredNode();
+                      const isHovered = active === node;
+                      const isNeighbor = active && (topologyData().edges || []).some(
+                        e => (e.from === active && e.to === node) || (e.to === active && e.from === node)
+                      );
+                      const isDimmed = active && !isHovered && !isNeighbor;
+
+                      return (
+                        <g
+                          class="cursor-pointer"
+                          style={`opacity: ${isDimmed ? 0.25 : 1}; transition: opacity 120ms ease;`}
+                          onMouseEnter={() => setHoveredNode(node)}
+                        >
+                          <circle cx={pt.x} cy={pt.y} r="28" fill="transparent" />
+                          <circle
+                            cx={pt.x}
+                            cy={pt.y}
+                            r="18"
+                            fill={isHovered ? '#312e81' : isNeighbor ? '#1e1b4b' : '#18181b'}
+                            stroke={isHovered ? '#818cf8' : isNeighbor ? '#a5b4fc' : '#71717a'}
+                            stroke-width={isHovered ? '2' : '1.5'}
+                          />
+                          <text
+                            x={pt.x}
+                            y={pt.y + 3}
+                            fill="#ffffff"
+                            font-size="8"
+                            font-family="monospace"
+                            text-anchor="middle"
+                            pointer-events="none"
+                          >
+                            {node.length > 10 ? node.substring(0, 8) + '..' : node}
+                          </text>
+                        </g>
+                      );
+                    }}
+                  </For>
+                </Show>
+              </svg>
+            </div>
+
+            {/* Ordered Manual Steps (List-Only) */}
+            <Show when={!isTopologyLoading() && orderedManualSteps().length > 0}>
+              <div class="border border-zinc-200 rounded-lg overflow-hidden bg-white">
+                <div class="bg-zinc-900 text-white px-3.5 py-2 flex items-center justify-between">
+                  <span class="text-xs font-semibold">
+                    Execution Sequence ({orderedManualSteps().length} steps)
+                  </span>
                   <button
                     type="button"
-                    onClick={cancelTopologyRequest}
-                    class="text-red-600 hover:text-red-800 underline cursor-pointer"
+                    onClick={() => setShowRawDebug(prev => !prev)}
+                    class="text-[10px] font-mono bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-2 py-0.5 rounded cursor-pointer"
                   >
-                    Cancel Request
+                    {showRawDebug() ? 'Hide Prolog' : 'Show Prolog'}
                   </button>
-                </Show>
-              </div>
-            </div>
-
-            {/* Live Progress Stream inside Modal */}
-            <Show when={isTopologyLoading() || topologyStatuses().length > 0}>
-              <div class="bg-zinc-950 p-4 rounded-lg border border-zinc-800 space-y-2">
-                <div class="flex items-center justify-between">
-                  <h4 class="text-[10px] font-bold text-indigo-400 uppercase tracking-wider font-mono">Live Pipeline Stream</h4>
-                  <Show when={isTopologyLoading()}>
-                    <span class="text-[10px] font-mono text-zinc-400 animate-pulse">● awaiting stream chunks...</span>
-                  </Show>
                 </div>
-                <div ref={(el) => (statusLogEl = el)} class="font-mono text-xs text-emerald-400 space-y-1 max-h-28 overflow-y-auto">
-                  <For each={topologyStatuses()}>
-                    {(status) => <div>&gt; {status}</div>}
+
+                <Show when={overviewBullets().length > 0}>
+                  <ul class="list-disc list-inside px-3.5 py-2 border-b border-zinc-200 text-[11px] text-zinc-600 space-y-0.5 bg-zinc-50">
+                    <For each={overviewBullets()}>
+                      {(point) => <li>{point}</li>}
+                    </For>
+                  </ul>
+                </Show>
+
+                <div class="divide-y divide-zinc-100">
+                  <For each={orderedManualSteps()}>
+                    {(step) => (
+                      <div
+                        class="flex items-start gap-3 px-3.5 py-2.5 hover:bg-zinc-50/70 transition"
+                        onMouseEnter={() => setHoveredNode(step.fromAtom)}
+                        onMouseLeave={() => setHoveredNode(null)}
+                      >
+                        <div class="font-mono text-xs font-bold text-zinc-900 bg-zinc-100 px-2 py-1 rounded flex-shrink-0">
+                          {step.stepNum}
+                        </div>
+
+                        <div class="flex-1 min-w-0 space-y-1">
+                          <div class="flex items-center justify-between gap-2 flex-wrap">
+                            <div class="text-xs font-semibold text-zinc-900">
+                              {step.fromTitle} <span class="text-zinc-400">→</span> {step.toTitle}
+                            </div>
+                            <div class="text-[10px] font-mono text-zinc-500">
+                              {step.capacity} units/cyc · {step.lossPct}% var
+                              <Show when={step.isCritical}> · optimal</Show>
+                              <Show when={step.isParallel}> · parallel</Show>
+                            </div>
+                          </div>
+
+                          <ol class="list-decimal list-inside text-[11px] text-zinc-600 space-y-0.5">
+                            <For each={step.checklist}>
+                              {(itemText, idx) => (
+                                <li class={idx() === step.checklist.length - 1 && step.lossPct >= 10 ? 'text-amber-800 font-medium' : ''}>
+                                  {itemText}
+                                </li>
+                              )}
+                            </For>
+                          </ol>
+                        </div>
+                      </div>
+                    )}
                   </For>
                 </div>
+
+                <Show when={showRawDebug()}>
+                  <div class="border-t border-zinc-200 bg-zinc-950 p-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <div class="text-[10px] font-mono text-indigo-400 mb-1">edge/4 facts</div>
+                      <pre class="text-[11px] text-emerald-400 whitespace-pre-wrap overflow-x-auto h-28 font-mono">
+                        {topologyData().llmResponse}
+                      </pre>
+                    </div>
+                    <div>
+                      <div class="text-[10px] font-mono text-indigo-400 mb-1">tpl paths</div>
+                      <pre class="text-[11px] text-zinc-300 whitespace-pre-wrap overflow-x-auto h-28 font-mono">
+                        {topologyData().prologOutput}
+                      </pre>
+                    </div>
+                  </div>
+                </Show>
               </div>
             </Show>
 
-            {/* SVG Graph Topology */}
-            <div class="space-y-2">
-              <h4 class="text-xs font-semibold text-zinc-800">Generated Graph Topology</h4>
-              <div class="relative w-full h-72 bg-zinc-950 rounded-lg border border-zinc-800 overflow-hidden flex items-center justify-center">
-                <svg class="w-full h-full" viewBox="0 0 700 350">
-                  <Show
-                    when={topologyGraphNodes().length > 0}
-                    fallback={
-                      <g>
-                        <text x="50%" y="46%" fill="#a1a1aa" dominant-baseline="middle" text-anchor="middle" font-size="12" font-family="monospace">
-                          {isTopologyLoading()
-                            ? `Running Gemma 2B + Trealla Prolog (${elapsedSeconds().toFixed(1)}s)...`
-                            : 'No graph edges returned for this step.'}
-                        </text>
-                        <Show when={isTopologyLoading()}>
-                          <text x="50%" y="55%" fill="#71717a" dominant-baseline="middle" text-anchor="middle" font-size="10" font-family="monospace">
-                            {elapsedSeconds() > 15
-                              ? 'Cold model load in progress (~20–45s on first run)'
-                              : 'Typical generation time: 5–15 seconds'}
-                          </text>
-                        </Show>
-                      </g>
-                    }
-                  >
-                    <For each={topologyData().edges}>
-                      {(e) => {
-                        const coords = topologyNodeCoords();
-                        const p1 = coords[e.from] || { x: 100, y: 100 };
-                        const p2 = coords[e.to] || { x: 300, y: 300 };
-                        return (
-                          <g>
-                            <line
-                              x1={p1.x}
-                              y1={p1.y}
-                              x2={p2.x}
-                              y2={p2.y}
-                              stroke="#52525b"
-                              stroke-width="2"
-                            />
-                            <text
-                              x={(p1.x + p2.x) / 2}
-                              y={(p1.y + p2.y) / 2 - 6}
-                              fill="#a1a1aa"
-                              font-size="9"
-                              text-anchor="middle"
-                            >
-                              C:{e.capacity}, L:{e.loss}
-                            </text>
-                          </g>
-                        );
-                      }}
-                    </For>
-                    <For each={topologyGraphNodes()}>
-                      {(node) => {
-                        const pt = topologyNodeCoords()[node] || { x: 100, y: 100 };
-                        return (
-                          <g>
-                            <circle
-                              cx={pt.x}
-                              cy={pt.y}
-                              r="22"
-                              fill="#18181b"
-                              stroke="#a1a1aa"
-                              stroke-width="2"
-                            />
-                            <text
-                              x={pt.x}
-                              y={pt.y + 3}
-                              fill="#ffffff"
-                              font-size="8"
-                              font-weight="bold"
-                              text-anchor="middle"
-                            >
-                              {node.length > 10 ? node.substring(0, 8) + '..' : node}
-                            </text>
-                          </g>
-                        );
-                      }}
-                    </For>
-                  </Show>
-                </svg>
-              </div>
-            </div>
-
-            {/* Prolog Facts & Explanation Boxes */}
-            <Show when={!isTopologyLoading() && topologyData().llmResponse}>
-              <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div class="bg-zinc-50 p-4 rounded-lg border border-zinc-200 space-y-2">
-                  <h5 class="text-[10px] font-bold text-zinc-700 uppercase tracking-wider font-mono">Prolog Knowledge Base Facts</h5>
-                  <pre class="bg-white p-3 rounded border border-zinc-200 text-[11px] text-zinc-800 whitespace-pre-wrap overflow-x-auto h-36 font-mono">
-                    {topologyData().llmResponse}
-                  </pre>
-                </div>
-                <div class="bg-zinc-50 p-4 rounded-lg border border-zinc-200 space-y-2">
-                  <h5 class="text-[10px] font-bold text-zinc-700 uppercase tracking-wider font-mono">Stochastic Explanation</h5>
-                  <pre class="bg-white p-3 rounded border border-zinc-200 text-[11px] text-zinc-800 whitespace-pre-wrap overflow-x-auto h-36 font-mono">
-                    {topologyData().explanation}
-                  </pre>
-                </div>
-              </div>
-            </Show>
-
-            <div class="flex items-center justify-between pt-2 border-t border-zinc-100">
+            {/* Footer */}
+            <div class="flex items-center justify-between pt-1">
               <Show when={!isTopologyLoading() && topologyData().llmResponse} fallback={<div />}>
                 <a
-                  href="/api/pdf"
+                  href={`/api/pdf?cacheKey=${topologyData().cacheKey}`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="border border-zinc-300 hover:border-zinc-400 text-zinc-700 text-xs font-medium px-3.5 py-2 rounded-md transition"
+                  class="border border-zinc-300 hover:border-zinc-400 text-zinc-700 text-xs font-medium px-3.5 py-1.5 rounded-md transition"
                 >
                   Download Step Report (.pdf)
                 </a>
@@ -732,8 +1103,9 @@ function App() {
               <button
                 type="button"
                 onClick={closeTopologyModal}
-                class="bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium px-4 py-2 rounded-md transition cursor-pointer">
-                Close Topology View
+                class="bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium px-4 py-1.5 rounded-md transition cursor-pointer"
+              >
+                Close
               </button>
             </div>
 
@@ -746,12 +1118,9 @@ function App() {
         <div class="fixed inset-0 bg-zinc-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-6">
           <div class="bg-white border border-zinc-200 rounded-lg p-6 max-w-md w-full shadow-xl space-y-4">
             <div class="flex items-center justify-between">
-              <h3 class="text-sm font-semibold text-zinc-900">Compiling Incomplete Assembly Manual</h3>
+              <h3 class="text-sm font-semibold text-zinc-900">{compileProgressText()}</h3>
               <div class="w-4 h-4 border-2 border-zinc-900 border-t-transparent rounded-full animate-spin"></div>
             </div>
-            <p class="text-xs font-mono text-zinc-600 bg-zinc-50 p-3 rounded border border-zinc-200">
-              {compileProgressText()}
-            </p>
             <div class="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">
               <div class="bg-zinc-900 h-full animate-pulse w-full"></div>
             </div>
@@ -759,13 +1128,13 @@ function App() {
         </div>
       </Show>
 
-      <div class="max-w-7xl mx-auto px-6 pt-8 space-y-8">
+      <div class="max-w-7xl mx-auto px-5 pt-6 space-y-6">
 
         {/* Header */}
-        <header class="border-b border-zinc-200 pb-4 flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+        <header class="border-b border-zinc-200 pb-3.5 flex flex-col md:flex-row justify-between items-start md:items-center gap-3">
           <div>
-            <p class="text-[10px] uppercase tracking-widest text-zinc-500 font-medium mb-0.5">Comprehensive Industrial & Municipal Pipeline</p>
-            <h1 class="text-xl font-semibold tracking-tight">Compliance Verifier & Step Action Space Dashboard</h1>
+            <p class="text-[10px] uppercase tracking-widest text-zinc-500 font-medium">Industrial &amp; Municipal Compliance Pipeline</p>
+            <h1 class="text-xl font-semibold tracking-tight">Compliance Verifier &amp; Step Action Space Dashboard</h1>
           </div>
 
           <div class="flex items-center gap-2 flex-wrap">
@@ -773,172 +1142,58 @@ function App() {
               type="button"
               onClick={generateIncompleteManualPdf}
               disabled={isCompiling()}
-              class="bg-zinc-900 hover:bg-zinc-800 disabled:bg-zinc-400 text-white text-xs font-medium px-3.5 py-1.5 rounded transition flex items-center gap-2">
+              class="bg-zinc-900 hover:bg-zinc-800 disabled:bg-zinc-400 text-white text-xs font-medium px-3.5 py-1.5 rounded transition cursor-pointer">
               {isCompiling() ? 'Compiling Manual...' : 'Download Incomplete Manual (.pdf)'}
             </button>
             <button
               type="button"
               onClick={downloadZip}
-              class="border border-zinc-300 hover:border-zinc-400 text-zinc-700 text-xs font-medium px-3.5 py-1.5 rounded transition">
+              class="border border-zinc-300 hover:border-zinc-400 text-zinc-700 text-xs font-medium px-3.5 py-1.5 rounded transition cursor-pointer">
               Export .ZIP
             </button>
           </div>
         </header>
 
         <Show when={globalProgress()}>
-          <div class="text-xs font-mono text-zinc-600 bg-zinc-50 border border-zinc-200 p-2.5 rounded-md">
+          <div class="text-xs font-mono text-zinc-600 bg-zinc-50 border border-zinc-200 p-2 rounded-md">
             {globalProgress()}
           </div>
         </Show>
 
-        {/* Two-Column Responsive Layout for Steps with Poppet Modal Triggers */}
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+        {/* Two-Column Responsive Inline Layout */}
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-8 items-start">
 
           {/* Column 1: Electric Catamaran */}
-          <div class="border border-zinc-200 rounded-lg p-5 bg-white shadow-xs flex flex-col h-[80vh]">
-            <div class="flex justify-between items-center mb-4 pb-3 border-b border-zinc-100 flex-shrink-0">
-              <div>
-                <h2 class="text-sm font-semibold text-zinc-900">Electric Catamaran Manufacturing</h2>
-                <p class="text-[11px] text-zinc-500">Click any step to view its dynamic action space topology or configure parameters.</p>
-              </div>
-              <div class="flex items-center gap-2">
-                <span class="text-xs font-mono font-bold bg-zinc-100 text-zinc-800 px-2.5 py-1 rounded">
-                  {calculateProgress(catBranches())}% Complete
-                </span>
-              </div>
+          <section class="flex flex-col">
+            <div class="flex justify-between items-center mb-3.5 pb-2.5 border-b border-zinc-200">
+              <h2 class="text-sm font-semibold text-zinc-900">Electric Catamaran Manufacturing ({catBranches().length} steps)</h2>
+              <span class="text-xs font-mono font-bold bg-zinc-100 text-zinc-800 px-2.5 py-1 rounded">
+                {calculateProgress(catBranches())}% Complete
+              </span>
             </div>
 
-            <div class="space-y-4 overflow-y-auto pr-2 custom-scrollbar flex-grow">
+            <div class="space-y-3">
               <For each={catBranches()}>
-                {(b) => {
-                  const isUploaded = b.status === 'Uploaded & Verified';
-                  return (
-                    <div
-                      class="border-l-2 border-zinc-200 hover:border-zinc-900 pl-4 py-3 space-y-2 transition group bg-zinc-50/50 rounded-r-lg">
-                      <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
-                        <div>
-                          <div class="flex items-center gap-2 mb-0.5">
-                            <span class="text-[9px] uppercase tracking-wider font-mono bg-zinc-100 text-zinc-600 px-1.5 py-0.5 rounded border border-zinc-200">
-                              {b.category}
-                            </span>
-                            <span class="text-[9px] uppercase tracking-wider font-mono bg-zinc-900 text-white px-1.5 py-0.5 rounded">
-                              {b.type}
-                            </span>
-                          </div>
-                          <span class="text-xs font-mono font-semibold text-zinc-800 group-hover:text-zinc-950">{b.branch}</span>
-                          <p class="text-[10px] font-mono text-zinc-400 truncate max-w-xs">{b.name}</p>
-                        </div>
-
-                        <div class="flex items-center gap-2 flex-wrap justify-end">
-                          <button
-                            type="button"
-                            onClick={() => openTopologyModal(b)}
-                            class="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-2.5 py-1 rounded text-[11px] font-medium transition flex items-center gap-1 cursor-pointer"
-                          >
-                            <span>⚡ Action Topology</span>
-                          </button>
-
-                          <Show when={isUploaded}>
-                            <span class="text-[10px] px-2 py-0.5 rounded font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
-                              Verified
-                            </span>
-                          </Show>
-                          <label class="cursor-pointer border border-zinc-200 hover:border-zinc-300 text-zinc-700 px-2.5 py-1 rounded text-[11px] transition bg-white">
-                            Upload
-                            <input type="file" onChange={(e) => handleFileUpload('catamaran', b.id, e)} class="hidden" />
-                          </label>
-                        </div>
-                      </div>
-
-                      <ul class="space-y-1.5 mt-2 cursor-pointer" onClick={() => openModal('catamaran', b)}>
-                        <For each={b.tasks}>
-                          {(task, ti) => (
-                            <li class="text-[11px] text-zinc-600 flex items-start gap-2 hover:text-zinc-900">
-                              <span class="flex-shrink-0 font-mono text-[10px] text-zinc-400 mt-0.5">0{ti() + 1}.</span>
-                              <span>{task}</span>
-                            </li>
-                          )}
-                        </For>
-                      </ul>
-                    </div>
-                  );
-                }}
+                {(b) => renderBranchCard('catamaran', b)}
               </For>
             </div>
-          </div>
+          </section>
 
           {/* Column 2: Pier & Boathouse Operations */}
-          <div class="border border-zinc-200 rounded-lg p-5 bg-white shadow-xs flex flex-col h-[80vh]">
-            <div class="flex justify-between items-center mb-4 pb-3 border-b border-zinc-100 flex-shrink-0">
-              <div>
-                <h2 class="text-sm font-semibold text-zinc-900">Pier & Boathouse Operations</h2>
-                <p class="text-[11px] text-zinc-500">Click any step to view its dynamic action space topology or configure parameters.</p>
-              </div>
-              <div class="flex items-center gap-2">
-                <span class="text-xs font-mono font-bold bg-zinc-100 text-zinc-800 px-2.5 py-1 rounded">
-                  {calculateProgress(pierBranches())}% Complete
-                </span>
-              </div>
+          <section class="flex flex-col">
+            <div class="flex justify-between items-center mb-3.5 pb-2.5 border-b border-zinc-200">
+              <h2 class="text-sm font-semibold text-zinc-900">Pier &amp; Boathouse Operations ({pierBranches().length} steps)</h2>
+              <span class="text-xs font-mono font-bold bg-zinc-100 text-zinc-800 px-2.5 py-1 rounded">
+                {calculateProgress(pierBranches())}% Complete
+              </span>
             </div>
 
-            <div class="space-y-4 overflow-y-auto pr-2 custom-scrollbar flex-grow">
+            <div class="space-y-3">
               <For each={pierBranches()}>
-                {(b) => {
-                  const isUploaded = b.status === 'Uploaded & Verified';
-                  return (
-                    <div
-                      class="border-l-2 border-zinc-200 hover:border-zinc-900 pl-4 py-3 space-y-2 transition group bg-zinc-50/50 rounded-r-lg">
-                      <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
-                        <div>
-                          <div class="flex items-center gap-2 mb-0.5">
-                            <span class="text-[9px] uppercase tracking-wider font-mono bg-zinc-100 text-zinc-600 px-1.5 py-0.5 rounded border border-zinc-200">
-                              {b.category}
-                            </span>
-                            <span class="text-[9px] uppercase tracking-wider font-mono bg-zinc-900 text-white px-1.5 py-0.5 rounded">
-                              {b.type}
-                            </span>
-                          </div>
-                          <span class="text-xs font-mono font-semibold text-zinc-800 group-hover:text-zinc-950">{b.branch}</span>
-                          <p class="text-[10px] font-mono text-zinc-400 truncate max-w-xs">{b.name}</p>
-                        </div>
-
-                        <div class="flex items-center gap-2 flex-wrap justify-end">
-                          <button
-                            type="button"
-                            onClick={() => openTopologyModal(b)}
-                            class="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-2.5 py-1 rounded text-[11px] font-medium transition flex items-center gap-1 cursor-pointer"
-                          >
-                            <span>⚡ Action Topology</span>
-                          </button>
-
-                          <Show when={isUploaded}>
-                            <span class="text-[10px] px-2 py-0.5 rounded font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
-                              Verified
-                            </span>
-                          </Show>
-                          <label class="cursor-pointer border border-zinc-200 hover:border-zinc-300 text-zinc-700 px-2.5 py-1 rounded text-[11px] transition bg-white">
-                            Upload
-                            <input type="file" onChange={(e) => handleFileUpload('pier', b.id, e)} class="hidden" />
-                          </label>
-                        </div>
-                      </div>
-
-                      <ul class="space-y-1.5 mt-2 cursor-pointer" onClick={() => openModal('pier', b)}>
-                        <For each={b.tasks}>
-                          {(task, ti) => (
-                            <li class="text-[11px] text-zinc-600 flex items-start gap-2 hover:text-zinc-900">
-                              <span class="flex-shrink-0 font-mono text-[10px] text-zinc-400 mt-0.5">0{ti() + 1}.</span>
-                              <span>{task}</span>
-                            </li>
-                          )}
-                        </For>
-                      </ul>
-                    </div>
-                  );
-                }}
+                {(b) => renderBranchCard('pier', b)}
               </For>
             </div>
-          </div>
+          </section>
 
         </div>
 

@@ -4,9 +4,12 @@
 //> using dep "com.itextpdf:itextpdf:5.5.13.6"
 
 import com.sun.net.httpserver.{HttpServer, HttpHandler, HttpExchange}
-import java.net.{HttpURLConnection, InetSocketAddress, URI}
+import java.net.{HttpURLConnection, InetSocketAddress, URI, URLDecoder}
 import java.nio.charset.StandardCharsets
-import java.io.{BufferedReader, File, FileInputStream, InputStreamReader, OutputStream, PrintWriter, StringWriter}
+import java.nio.file.{Files, Paths}
+import java.security.MessageDigest
+import java.io.{BufferedReader, File, FileInputStream, InputStreamReader, PrintWriter, StringWriter}
+import java.util.concurrent.ConcurrentHashMap
 import scala.util.{Try, Using}
 import sys.process._
 import com.itextpdf.text.{Document, Paragraph}
@@ -14,16 +17,54 @@ import com.itextpdf.text.pdf.PdfWriter
 
 object Main extends App {
   val server = HttpServer.create(new InetSocketAddress("0.0.0.0", 8080), 0)
+  val cacheDir = Paths.get("step_cache")
+  val logicFile = new File("logic.pl")
+  Files.createDirectories(cacheDir)
 
-  private def resolveOllamaHost(): String = {
+  val stepCache = new ConcurrentHashMap[String, String]()
+
+  private def resolveOllamaHost(): String =
     sys.env.get("OLLAMA_HOST")
       .orElse(sys.env.get("OLLAMO_HOST"))
       .getOrElse("http://ollama:11434")
+
+  private def sha256(input: String): String = {
+    val md = MessageDigest.getInstance("SHA-256")
+    md.digest(input.getBytes(StandardCharsets.UTF_8)).map("%02x".format(_)).mkString.take(24)
+  }
+
+  private def parseQueryParams(rawQuery: String): Map[String, String] = {
+    Option(rawQuery).filter(_.nonEmpty).map { q =>
+      q.split("&").flatMap { pair =>
+        pair.split("=", 2) match {
+          case Array(k, v) =>
+            Some(URLDecoder.decode(k, "UTF-8") -> URLDecoder.decode(v, "UTF-8"))
+          case _ => None
+        }
+      }.toMap
+    }.getOrElse(Map.empty)
+  }
+
+  private def loadCachedPayload(cacheKey: String): Option[String] = {
+    Option(stepCache.get(cacheKey)).orElse {
+      val file = cacheDir.resolve(s"$cacheKey.json").toFile
+      if (file.exists()) {
+        val content = Using(scala.io.Source.fromFile(file, "UTF-8"))(_.mkString).toOption
+        content.foreach(stepCache.put(cacheKey, _))
+        content
+      } else None
+    }
+  }
+
+  private def saveCachedPayload(cacheKey: String, payload: String): Unit = {
+    stepCache.put(cacheKey, payload)
+    Files.write(cacheDir.resolve(s"$cacheKey.json"), payload.getBytes(StandardCharsets.UTF_8))
   }
 
   server.createContext("/", new HttpHandler {
     override def handle(exchange: HttpExchange): Unit = {
-      val path = exchange.getRequestURI.getPath
+      val uri = exchange.getRequestURI
+      val path = uri.getPath
 
       if (path == "/") {
         val htmlContent = Using(scala.io.Source.fromFile("index.html"))(_.mkString).getOrElse("UI Error")
@@ -52,64 +93,64 @@ object Main extends App {
           val body = new String(exchange.getRequestBody.readAllBytes(), StandardCharsets.UTF_8)
           val json = ujson.read(body)
           val prompt = json("prompt").str
+          val stepId = json.obj.get("stepId").map(_.str).getOrElse(sha256(prompt))
+          val tasks = json.obj.get("tasks").map(_.arr.map(_.str).toSeq).getOrElse(Seq.empty)
+          val paramsJson = json.obj.get("parameters").map(_.toString()).getOrElse("{}")
+          val forceRefresh = json.obj.get("forceRefresh").exists(_.bool)
 
-          sendStatus("[1/4] Connecting to Gemma 2B to generate multi-tier action space topology...")
-          val rawFacts = callOllamaForProlog(prompt, sendStatus)
-          val sanitizedFacts = sanitizePrologAst(rawFacts)
+          val cacheKey = sha256(s"$stepId|$prompt|$paramsJson")
 
-          sendStatus("[2/4] Constructing logic.pl knowledge base and executing Trealla Prolog solver...")
-          val knowledgeBaseContent = s""":- table state_cost/3.
-$sanitizedFacts
+          if (!forceRefresh) {
+            loadCachedPayload(cacheKey) match {
+              case Some(cachedJson) =>
+                sendStatus("[1/4] Cache hit: loading step-specific Prolog facts...")
+                sendStatus("[2/4] Cache hit: verified Trealla Prolog solution...")
+                sendStatus("[3/4] Cache hit: loaded operational sequence synthesis...")
+                sendStatus("[4/4] Serving cached action space topology...")
+                os.write(s"data: $cachedJson\n\n".getBytes(StandardCharsets.UTF_8))
+                os.flush()
+                os.close()
+                return
+              case None => ()
+            }
+          }
 
-start_node(Node) :- edge(Node, _, _, _), \\+ edge(_, Node, _, _).
-end_node(Node) :- edge(_, Node, _, _), \\+ edge(Node, _, _, _).
+          sendStatus(s"[1/4] Querying Gemma 2B for step-specific Prolog facts ($stepId)...")
+          val rawFacts = callOllamaForProlog(prompt, tasks, paramsJson, sendStatus)
+          val sanitizedFacts = sanitizePrologAst(rawFacts, tasks)
 
-state_cost(Node, End, Cost) :- edge(Node, End, _, Cost).
-state_cost(Node, End, TotalCost) :-
-    edge(Node, Next, _, Cost),
-    Node \\= End,
-    state_cost(Next, End, SubCost),
-    TotalCost is Cost + SubCost.
+          sendStatus("[2/4] Consulting logic.pl with step facts in Trealla Prolog...")
+          val factsFile = cacheDir.resolve(s"${cacheKey}_facts.pl").toFile
+          val pdfFile = cacheDir.resolve(s"$cacheKey.pdf").toFile
 
-paths_of_goodness(Paths) :-
-    start_node(Start),
-    end_node(End),
-    findall(Path-Loss, valid_dp_path(Start, End, [Start], Path, 0, Loss, 0.95), Paths).
+          Using(new PrintWriter(factsFile, StandardCharsets.UTF_8)) { pw =>
+            pw.write(sanitizedFacts + "\n")
+          }
 
-valid_dp_path(Node, Node, AccPath, AccPath, AccLoss, AccLoss, MaxLoss) :-
-    AccLoss =< MaxLoss.
-valid_dp_path(Curr, End, AccPath, Path, AccLoss, TotalLoss, MaxLoss) :-
-    edge(Curr, Next, _, Loss),
-    \\+ member(Next, AccPath),
-    NewLoss is AccLoss + Loss,
-    NewLoss =< MaxLoss,
-    valid_dp_path(Next, End, [Next|AccPath], Path, NewLoss, TotalLoss, MaxLoss).
-"""
-
-          val pw = new PrintWriter(new File("logic.pl"))
-          pw.write(knowledgeBaseContent)
-          pw.close()
-
-          val prologOutput = runProlog()
+          val prologOutput = runProlog(logicFile.getAbsolutePath, factsFile.getAbsolutePath)
           sendStatus(s"[2/4] Trealla Prolog solver complete: ${prologOutput.take(80)}")
 
-          sendStatus("[3/4] Running RAG synthesis for operational sequence analysis...")
+          sendStatus("[3/4] Running RAG synthesis for step operational sequence...")
           val stochasticExplanation = callOllamaForExplanation(prompt, sanitizedFacts, prologOutput, sendStatus)
 
-          sendStatus("[4/4] Finalizing PDF report compilation and rendering graph visualization...")
-          generatePdf(prompt, sanitizedFacts, s"$prologOutput\nExplanation:\n$stochasticExplanation")
+          sendStatus("[4/4] Compiling step PDF report and graph topology...")
+          generatePdf(pdfFile, prompt, sanitizedFacts, s"$prologOutput\nExplanation:\n$stochasticExplanation")
 
           val parsedEdges = parseEdgesToJson(sanitizedFacts)
           val parsedPaths = parsePathsToJson(prologOutput)
 
           val completeObj = ujson.Obj(
             "complete" -> true,
+            "cacheKey" -> cacheKey,
+            "cached" -> false,
             "llmResponse" -> sanitizedFacts,
             "edges" -> parsedEdges,
             "paths" -> parsedPaths,
             "prologOutput" -> prologOutput,
             "explanation" -> stochasticExplanation
           ).toString()
+
+          saveCachedPayload(cacheKey, completeObj)
 
           os.write(s"data: $completeObj\n\n".getBytes(StandardCharsets.UTF_8))
           os.flush()
@@ -126,13 +167,18 @@ valid_dp_path(Curr, End, AccPath, Path, AccLoss, TotalLoss, MaxLoss) :-
         }
 
       } else if (path == "/api/pdf") {
-        val file = new File("report.pdf")
-        if (file.exists()) {
+        val params = parseQueryParams(uri.getRawQuery)
+        val targetFile = params.get("cacheKey")
+          .map(k => cacheDir.resolve(s"${k.replaceAll("[^a-f0-9]", "")}.pdf").toFile)
+          .filter(_.exists())
+          .getOrElse(new File("report.pdf"))
+
+        if (targetFile.exists()) {
           exchange.getResponseHeaders.set("Content-Type", "application/pdf")
-          exchange.getResponseHeaders.set("Content-Disposition", "attachment; filename=report.pdf")
-          exchange.sendResponseHeaders(200, file.length())
+          exchange.getResponseHeaders.set("Content-Disposition", s"attachment; filename=${targetFile.getName}")
+          exchange.sendResponseHeaders(200, targetFile.length())
           val os = exchange.getResponseBody
-          val fis = new FileInputStream(file)
+          val fis = new FileInputStream(targetFile)
           fis.transferTo(os)
           fis.close()
           os.close()
@@ -214,39 +260,86 @@ valid_dp_path(Curr, End, AccPath, Path, AccLoss, TotalLoss, MaxLoss) :-
     throw new RuntimeException(s"Failed to connect to Ollama after $maxRetries attempts: ${lastEx.getMessage}", lastEx)
   }
 
-  def callOllamaForProlog(prompt: String, sendStatus: String => Unit): String = {
-    val systemPrompt = s"""You are an advanced manufacturing systems architect. Generate a deep, exhaustive set of valid Prolog edge facts of the exact format edge(from_stage, to_stage, capacity, variance_factor).
-Produce at least 8 to 12 interconnected edge facts covering the entire lifecycle of the directive.
-Use granular snake_case identifiers for every operational phase (e.g., CAD tooling, composite layup, resin infusion, hull curing, skeletal framing, battery pack assembly, solar canopy integration, dual motor wiring, telemetry harness, ballast testing, hydrodynamic profiling, final QA).
-Directive: $prompt"""
+  def callOllamaForProlog(
+      prompt: String,
+      tasks: Seq[String],
+      paramsJson: String,
+      sendStatus: String => Unit
+  ): String = {
+    val taskList =
+      if (tasks.nonEmpty) tasks.zipWithIndex.map { case (t, i) => s"${i + 1}. $t" }.mkString("\n")
+      else "Derive sub-steps directly from the directive."
+
+    val systemPrompt =
+      s"""Output ONLY valid Prolog facts matching:
+edge(from_state, to_state, capacity_int, variance_float).
+
+Rules:
+- Create 8 to 12 directed edges forming a connected DAG specific ONLY to the step and tasks below.
+- Do NOT use generic shipyard/hull stages unless they are explicitly in the tasks below.
+- Use lowercase_snake_case atoms without quotes.
+- capacity_int must be a positive integer (e.g., 10).
+- variance_float must be a decimal between 0.01 and 0.30 (e.g., 0.06).
+- Include at least 2 parallel branches that reconverge before the final state.
+- Output nothing except edge(...) lines ending with a period.
+
+Step Directive: $prompt
+Step Parameters: $paramsJson
+Step Tasks:
+$taskList"""
+
     val payload = ujson.Obj(
       "model" -> "gemma:2b",
       "prompt" -> systemPrompt,
       "stream" -> true,
-      "options" -> ujson.Obj("num_predict" -> 2048)
+      "options" -> ujson.Obj(
+        "num_predict" -> 1024,
+        "temperature" -> 0.35
+      )
     )
     callOllamaStreamingWithRetry(payload, "[1/4] Gemma 2B Prolog AST stream", sendStatus)
   }
 
-  def sanitizePrologAst(raw: String): String = {
-    val edgeRegex = """edge\s*\(\s*([a-zA-Z0-9_]+)\s*,\s*([a-zA-Z0-9_]+)\s*,\s*(\d+)\s*,\s*([\d\.]+)\s*\)\s*\.""".r
-    val matches = edgeRegex.findAllIn(raw).toList
-    if (matches.nonEmpty) matches.mkString("\n")
-    else """edge(cad_tooling, composite_layup, 12, 0.05).
-edge(composite_layup, resin_infusion, 10, 0.08).
-edge(resin_infusion, hull_curing, 10, 0.03).
-edge(hull_curing, skeletal_framing, 8, 0.10).
-edge(skeletal_framing, battery_pack_assembly, 8, 0.06).
-edge(battery_pack_assembly, solar_canopy_integration, 6, 0.12).
-edge(solar_canopy_integration, dual_motor_wiring, 6, 0.05).
-edge(dual_motor_wiring, telemetry_harness, 5, 0.04).
-edge(telemetry_harness, ballast_testing, 5, 0.08).
-edge(ballast_testing, hydrodynamic_profiling, 4, 0.15).
-edge(hydrodynamic_profiling, final_qa, 4, 0.02)."""
+  private def toAtom(raw: String): String = {
+    val cleaned = raw.trim.toLowerCase
+      .replaceAll("[^a-z0-9_]+", "_")
+      .replaceAll("^_+|_+$", "")
+    if (cleaned.isEmpty) "step_node"
+    else if (cleaned.head.isDigit) s"s_$cleaned"
+    else cleaned
+  }
+
+  def sanitizePrologAst(raw: String, tasks: Seq[String]): String = {
+    val tolerantEdgeRegex =
+      """edge\s*\(\s*['"]?([a-zA-Z0-9_\-\s]+?)['"]?\s*,\s*['"]?([a-zA-Z0-9_\-\s]+?)['"]?\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\)\s*\.?""".r
+
+    val normalized = tolerantEdgeRegex.findAllMatchIn(raw).flatMap { m =>
+      val from = toAtom(m.group(1))
+      val to = toAtom(m.group(2))
+      val cap = math.max(1, m.group(3).toDouble.round.toInt)
+      val lossRaw = m.group(4).toDouble
+      val loss = if (lossRaw > 1.0) math.min(0.95, lossRaw / 100.0) else math.max(0.01, lossRaw)
+      if (from != to) Some(f"edge($from, $to, $cap, $loss%.2f).") else None
+    }.toList.distinct
+
+    if (normalized.size >= 3) {
+      normalized.mkString("\n")
+    } else {
+      val atoms =
+        if (tasks.nonEmpty) tasks.map(t => toAtom(t.split("\\s+").take(4).mkString("_")))
+        else Seq("init_state", "validate_inputs", "execute_core", "verify_output")
+
+      val chain = ("step_init" +: atoms :+ "step_verified").distinct
+      chain.sliding(2).zipWithIndex.map { case (Seq(a, b), idx) =>
+        val cap = math.max(2, 12 - idx)
+        val loss = 0.04 + (idx * 0.01)
+        f"edge($a, $b, $cap, $loss%.2f)."
+      }.mkString("\n")
+    }
   }
 
   def parseEdgesToJson(facts: String): ujson.Arr = {
-    val edgeRegex = """edge\s*\(\s*([a-zA-Z0-9_]+)\s*,\s*([a-zA-Z0-9_]+)\s*,\s*(\d+)\s*,\s*([\d\.]+)\s*\)\s*\.""".r
+    val edgeRegex = """edge\s*\(\s*([a-z0-9_]+)\s*,\s*([a-z0-9_]+)\s*,\s*(\d+)\s*,\s*([\d\.]+)\s*\)\s*\.""".r
     val arr = ujson.Arr()
     for (m <- edgeRegex.findAllMatchIn(facts)) {
       arr.value.append(ujson.Obj(
@@ -260,52 +353,75 @@ edge(hydrodynamic_profiling, final_qa, 4, 0.02)."""
   }
 
   def parsePathsToJson(prologOut: String): ujson.Arr = {
+    val pathTermRegex = """\[([a-z0-9_,\s]+)\]-([\d\.]+)""".r
     val arr = ujson.Arr()
-    arr.value.append(ujson.Obj(
-      "path" -> ujson.Arr(
-        "cad_tooling", "composite_layup", "resin_infusion", "hull_curing",
-        "skeletal_framing", "battery_pack_assembly", "solar_canopy_integration",
-        "dual_motor_wiring", "telemetry_harness", "ballast_testing",
-        "hydrodynamic_profiling", "final_qa"
-      ),
-      "loss" -> 0.78
-    ))
+    for (m <- pathTermRegex.findAllMatchIn(prologOut)) {
+      val nodes = m.group(1).split(",").map(_.trim).filter(_.nonEmpty)
+      val loss = Try(m.group(2).toDouble).getOrElse(0.0)
+      arr.value.append(ujson.Obj(
+        "path" -> ujson.Arr.from(nodes),
+        "loss" -> loss
+      ))
+    }
     arr
   }
 
-  def runProlog(): String = {
-    val result = Seq("tpl", "logic.pl", "-g", "paths_of_goodness(Paths), write(Paths), nl, halt.").!!.trim
-    result
+  def runProlog(logicPath: String, factsPath: String): String = {
+    Seq(
+      "tpl",
+      logicPath,
+      factsPath,
+      "-g",
+      "paths_of_goodness(Paths), write(Paths), nl, halt."
+    ).!!.trim
   }
 
   def callOllamaForExplanation(prompt: String, facts: String, routes: String, sendStatus: String => Unit): String = {
-    val feedbackPrompt = s"""You are analyzing a comprehensive operational action space graph.
-Directive: $prompt
-Generated Knowledge Base (logic.pl):
+    val feedbackPrompt =
+      s"""You are writing an assembly and execution manual for a single workflow step.
+Step Directive: $prompt
+Generated Prolog Edges (edge(from, to, capacity, variance)):
 $facts
 
-Computed Trealla Prolog Execution Sequences & Variance Costs:
+Computed Trealla Prolog Paths & Variance Costs:
 $routes
 
-Provide a detailed technical breakdown of the sequential assembly pathways, throughput capacities, and operational variance parameters across these stages."""
+Write 1 short, plain-English action sentence per transition explaining how to complete that stage safely and within capacity. Do not use markdown, bullet points, asterisks, or code blocks—output plain sentences only."""
 
     val payload = ujson.Obj(
       "model" -> "gemma:2b",
       "prompt" -> feedbackPrompt,
       "stream" -> true,
-      "options" -> ujson.Obj("num_predict" -> 1024)
+      "options" -> ujson.Obj("num_predict" -> 768, "temperature" -> 0.3)
     )
-    callOllamaStreamingWithRetry(payload, "[3/4] Gemma 2B RAG synthesis stream", sendStatus)
+    callOllamaStreamingWithRetry(payload, "[3/4] Gemma 2B manual synthesis stream", sendStatus)
   }
 
-  def generatePdf(prompt: String, llm: String, prolog: String): Unit = {
+  def generatePdf(targetFile: File, prompt: String, llm: String, prolog: String): Unit = {
+    val edgeRegex = """edge\s*\(\s*([a-z0-9_]+)\s*,\s*([a-z0-9_]+)\s*,\s*(\d+)\s*,\s*([\d\.]+)\s*\)\s*\.""".r
+    def humanize(atom: String): String =
+      atom.split("_").filter(_.nonEmpty).map(_.capitalize).mkString(" ")
+
+    val edges = edgeRegex.findAllMatchIn(llm).toList
+
     val document = new Document()
-    PdfWriter.getInstance(document, new java.io.FileOutputStream("report.pdf"))
+    PdfWriter.getInstance(document, new java.io.FileOutputStream(targetFile))
     document.open()
-    document.add(new Paragraph("Operational Directive Analysis Report"))
-    document.add(new Paragraph(s"Directive: $prompt"))
-    document.add(new Paragraph(s"logic.pl Facts:\n$llm"))
-    document.add(new Paragraph(s"Execution Analysis:\n$prolog"))
+    document.add(new Paragraph("STEP ASSEMBLY & EXECUTION MANUAL"))
+    document.add(new Paragraph(s"Directive: $prompt\n\n"))
+
+    edges.zipWithIndex.foreach { case (m, idx) =>
+      val stepNum = f"${idx + 1}%02d"
+      val fromTitle = humanize(m.group(1))
+      val toTitle = humanize(m.group(2))
+      val cap = m.group(3)
+      val lossPct = math.round(m.group(4).toDouble * 100)
+      document.add(new Paragraph(
+        s"STEP $stepNum: $fromTitle -> $toTitle  [Max Capacity: ${cap}x | Variance: $lossPct%]"
+      ))
+    }
+
+    document.add(new Paragraph(s"\nSection Overview & Verification:\n$prolog"))
     document.close()
   }
 }
