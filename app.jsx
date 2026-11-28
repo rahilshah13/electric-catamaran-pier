@@ -31,11 +31,11 @@ const CATEGORY_BADGE_STYLES = {
 };
 
 const TYPE_BADGE_STYLES = {
-  STEP: 'bg-blue-50 text-blue-800 border-blue-200',
-  JSON: 'bg-amber-50 text-amber-800 border-amber-200',
-  CSV: 'bg-emerald-50 text-emerald-800 border-emerald-200',
-  GLTF: 'bg-purple-50 text-purple-800 border-purple-200',
-  GLB: 'bg-fuchsia-50 text-fuchsia-800 border-fuchsia-200'
+  STEP: 'bg-blue-50 hover:bg-blue-100 text-blue-800 border-blue-200',
+  JSON: 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200',
+  CSV: 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200',
+  GLTF: 'bg-purple-50 hover:bg-purple-100 text-purple-800 border-purple-200',
+  GLB: 'bg-fuchsia-50 hover:bg-fuchsia-100 text-fuchsia-800 border-fuchsia-200'
 };
 
 function getCategoryBadgeClass(category) {
@@ -43,7 +43,7 @@ function getCategoryBadgeClass(category) {
 }
 
 function getTypeBadgeClass(type) {
-  return TYPE_BADGE_STYLES[type] || 'bg-zinc-100 text-zinc-800 border-zinc-300';
+  return TYPE_BADGE_STYLES[type] || 'bg-zinc-100 hover:bg-zinc-200 text-zinc-800 border-zinc-300';
 }
 
 function formatParamLabel(key) {
@@ -58,26 +58,30 @@ function formatParamLabel(key) {
   return tokens.map(w => w[0].toUpperCase() + w.slice(1)).join(' ');
 }
 
+function slugifyId(id) {
+  return String(id || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+}
+
 function App() {
   const [catBranches, setCatBranches] = createSignal(INITIAL_CATAMARAN_BRANCHES);
   const [pierBranches, setPierBranches] = createSignal(INITIAL_PIER_BRANCHES);
   const [globalProgress, setGlobalProgress] = createSignal('');
-  const [isCompiling, setIsCompiling] = createSignal(false);
-  const [compileProgressText, setCompileProgressText] = createSignal('');
+  const [isExportingZip, setIsExportingZip] = createSignal(false);
+  const [exportProgressText, setExportProgressText] = createSignal('');
 
   // Parameter Modal state
   const [modalItem, setModalItem] = createSignal(null);
   const [modalDomain, setModalDomain] = createSignal(null);
   const [modalParams, setModalParams] = createSignal({});
 
-  // Step-Specific Action Space Topology Modal state
-  const [topologyModalItem, setTopologyModalItem] = createSignal(null);
-  const [isTopologyLoading, setIsTopologyLoading] = createSignal(false);
+  // Project-Wide Action Space Plan View state
+  const [showProjectPlan, setShowProjectPlan] = createSignal(false);
+  const [isPlanLoading, setIsPlanLoading] = createSignal(false);
   const [elapsedSeconds, setElapsedSeconds] = createSignal(0);
-  const [pipelineStage, setPipelineStage] = createSignal({ step: 0, label: 'Idle', estimate: '' });
+  const [pipelineStage, setPipelineStage] = createSignal({ step: 0, label: 'Not generated', estimate: '' });
   const [showRawDebug, setShowRawDebug] = createSignal(false);
   const [hoveredNode, setHoveredNode] = createSignal(null);
-  const [topologyData, setTopologyData] = createSignal({
+  const [projectPlanData, setProjectPlanData] = createSignal({
     cacheKey: '',
     llmResponse: '',
     explanation: '',
@@ -88,6 +92,11 @@ function App() {
 
   let timerInterval = null;
   let currentAbortController = null;
+
+  const allBranches = createMemo(() => [
+    ...catBranches().map(b => ({ ...b, domain: 'catamaran', domainLabel: 'Catamaran' })),
+    ...pierBranches().map(b => ({ ...b, domain: 'pier', domainLabel: 'Pier & Boathouse' }))
+  ]);
 
   const stopTimer = () => {
     if (timerInterval !== null) {
@@ -122,23 +131,23 @@ function App() {
 
   const updateStageFromStatus = (statusText) => {
     if (statusText.startsWith('[4/4]')) {
-      setPipelineStage({ step: 4, label: '4/4 Compiling PDF & steps', estimate: 'Finalizing' });
+      setPipelineStage({ step: 4, label: '4/4 Compiling project plan & PDF', estimate: 'Finalizing' });
     } else if (statusText.startsWith('[3/4]')) {
-      setPipelineStage({ step: 3, label: '3/4 Synthesizing sequence (Gemma 2B)', estimate: '~5–12 s' });
+      setPipelineStage({ step: 3, label: '3/4 Synthesizing master sequence (Gemma 2B)', estimate: '~5–12 s' });
     } else if (statusText.startsWith('[2/4]')) {
-      setPipelineStage({ step: 2, label: '2/4 Solving DP paths (Trealla Prolog)', estimate: '< 2 s' });
+      setPipelineStage({ step: 2, label: '2/4 Solving project DP paths (Trealla Prolog)', estimate: '< 2 s' });
     } else if (statusText.startsWith('[1/4]')) {
-      setPipelineStage({ step: 1, label: '1/4 Generating edge/4 facts (Gemma 2B)', estimate: '~5–15 s' });
+      setPipelineStage({ step: 1, label: '1/4 Generating project edge/4 facts (Gemma 2B)', estimate: '~5–15 s' });
     }
   };
 
-  const cancelTopologyRequest = () => {
+  const cancelProjectPlanRequest = () => {
     if (currentAbortController) {
       currentAbortController.abort();
       currentAbortController = null;
     }
     stopTimer();
-    setIsTopologyLoading(false);
+    setIsPlanLoading(false);
     setPipelineStage({
       step: 0,
       label: 'Cancelled',
@@ -146,7 +155,7 @@ function App() {
     });
   };
 
-  const openTopologyModal = async (item, forceRefresh = false) => {
+  const generateProjectPlan = async (forceRefresh = false) => {
     if (currentAbortController) {
       currentAbortController.abort();
     }
@@ -156,43 +165,45 @@ function App() {
     currentAbortController = ctrl;
     const startTime = Date.now();
 
+    setShowProjectPlan(true);
     setElapsedSeconds(0);
-    setIsTopologyLoading(true);
+    setIsPlanLoading(true);
     setShowRawDebug(false);
     setHoveredNode(null);
     setPipelineStage({
       step: 1,
-      label: '1/4 Connecting to solver stream',
+      label: '1/4 Connecting to project solver stream',
       estimate: '~5–15 s'
-    });
-    setTopologyData({
-      cacheKey: '',
-      llmResponse: '',
-      explanation: '',
-      edges: [],
-      paths: [],
-      prologOutput: ''
     });
 
     timerInterval = setInterval(() => {
       setElapsedSeconds((Date.now() - startTime) / 1000);
     }, 100);
 
-    setTopologyModalItem(item);
+    const steps = allBranches();
+    const stepSummary = steps
+      .map(s => `[${s.id}] ${s.branch} (${s.domainLabel} · ${s.category} · ${s.type})`)
+      .join('; ');
 
-    const standardContext = item.standardRef ? ` Standard: ${item.standardRef}.` : '';
-    const criteriaContext = item.acceptanceCriteria ? ` Criteria: ${item.acceptanceCriteria}.` : '';
-    const stepPrompt = `Analyze operational action space for step: ${item.branch} (${item.category} - ${item.type}).${standardContext}${criteriaContext} Key tasks: ${(item.tasks || []).join('; ')}`;
+    const allTasks = steps.map(s => `${s.id}: ${s.branch} — ${(s.tasks || [])[0] || ''}`);
+    const mergedParams = {};
+    steps.forEach(s => {
+      Object.entries(s.parameters || {}).forEach(([k, v]) => {
+        mergedParams[`${s.id}_${k}`] = v;
+      });
+    });
+
+    const projectPrompt = `Synthesize the unified project-wide operational action space DAG across all ${steps.length} Electric Catamaran Manufacturing and Pier & Boathouse Operations steps. Use step IDs (cat_01..cat_16, pier_01..pier_11) or step names in edge/4 transitions so each step maps to its dependencies and downstream handoffs: ${stepSummary}`;
 
     try {
       const response = await fetch('/api/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          stepId: item.id,
-          prompt: stepPrompt,
-          tasks: item.tasks || [],
-          parameters: item.parameters || {},
+          stepId: 'project-master-plan',
+          prompt: projectPrompt,
+          tasks: allTasks,
+          parameters: mergedParams,
           forceRefresh
         }),
         signal: ctrl.signal
@@ -226,7 +237,7 @@ function App() {
                   : `Verified (${elapsedSeconds().toFixed(1)} s)`,
                 estimate: `${edges.length} edges`
               });
-              setTopologyData({
+              setProjectPlanData({
                 cacheKey: data.cacheKey || '',
                 llmResponse: data.llmResponse || '',
                 explanation: data.explanation || '',
@@ -249,19 +260,8 @@ function App() {
     } finally {
       stopTimer();
       currentAbortController = null;
-      setIsTopologyLoading(false);
+      setIsPlanLoading(false);
     }
-  };
-
-  const closeTopologyModal = () => {
-    if (currentAbortController) {
-      currentAbortController.abort();
-      currentAbortController = null;
-    }
-    stopTimer();
-    setIsTopologyLoading(false);
-    setHoveredNode(null);
-    setTopologyModalItem(null);
   };
 
   const humanizeAtom = (atom) =>
@@ -271,7 +271,7 @@ function App() {
 
   const topologyGraphNodes = createMemo(() => {
     const set = new Set();
-    const edges = topologyData().edges || [];
+    const edges = projectPlanData().edges || [];
     edges.forEach(e => {
       set.add(e.from);
       set.add(e.to);
@@ -281,7 +281,7 @@ function App() {
 
   const topologyNodeCoords = createMemo(() => {
     const nodes = topologyGraphNodes();
-    const edges = topologyData().edges || [];
+    const edges = projectPlanData().edges || [];
     const coords = {};
     if (nodes.length === 0) return coords;
 
@@ -326,10 +326,10 @@ function App() {
     });
 
     const sortedCols = Array.from(columns.keys()).sort((a, b) => a - b);
-    const width = 760;
-    const height = 250;
-    const padX = 72;
-    const padY = 42;
+    const width = 920;
+    const height = 280;
+    const padX = 76;
+    const padY = 44;
     const colSpan = sortedCols.length > 1 ? (width - padX * 2) / (sortedCols.length - 1) : 0;
 
     sortedCols.forEach((colIdx, ci) => {
@@ -348,7 +348,7 @@ function App() {
   const hoveredNodeDetails = createMemo(() => {
     const node = hoveredNode();
     if (!node) return null;
-    const edges = topologyData().edges || [];
+    const edges = projectPlanData().edges || [];
     return {
       atom: node,
       title: humanizeAtom(node),
@@ -358,7 +358,7 @@ function App() {
   });
 
   const overviewBullets = createMemo(() => {
-    const raw = topologyData().explanation || '';
+    const raw = projectPlanData().explanation || '';
     if (!raw.trim()) return [];
     return raw
       .replace(/```[\s\S]*?```/g, ' ')
@@ -370,12 +370,9 @@ function App() {
   });
 
   const orderedManualSteps = createMemo(() => {
-    const data = topologyData();
+    const data = projectPlanData();
     const edges = data.edges || [];
     if (edges.length === 0) return [];
-
-    const item = topologyModalItem();
-    const itemTasks = (item && item.tasks) ? item.tasks : [];
 
     const rawSentences = (data.explanation || '')
       .replace(/```[\s\S]*?```/g, ' ')
@@ -440,20 +437,7 @@ function App() {
       const isParallel = (outgoingCount[edge.from] || 0) > 1;
       const isCritical = optimalEdgeSet.has(`${edge.from}->${edge.to}`);
       const lossPct = Math.round((Number(edge.loss) || 0) * 100);
-
-      const pairedNote =
-        rawSentences[idx] ||
-        (itemTasks.length > 0 ? itemTasks[idx % itemTasks.length] : '');
-
-      const checklist = [
-        `Verify ${fromTitle} complete (cap: ${edge.capacity} units/cyc).`,
-        pairedNote ? pairedNote.replace(/\.$/, '') + '.' : `Advance ${fromTitle} to ${toTitle}.`,
-        lossPct >= 10
-          ? `Variance ${lossPct}% (elevated): verify tolerances before lock.`
-          : isParallel
-          ? `Variance ${lossPct}% · parallel track from ${fromTitle}.`
-          : `Variance ${lossPct}% · nominal tolerance.`
-      ];
+      const pairedNote = rawSentences[idx] || '';
 
       return {
         stepNum: String(idx + 1).padStart(2, '0'),
@@ -465,9 +449,78 @@ function App() {
         lossPct,
         isParallel,
         isCritical,
-        checklist
+        note: pairedNote ? pairedNote.replace(/\.$/, '') + '.' : `Transition ${fromTitle} → ${toTitle} (${edge.capacity} u/cyc).`
       };
     });
+  });
+
+  // Map project-wide plan slices onto each discrete branch card
+  const planSliceByBranchId = createMemo(() => {
+    const steps = orderedManualSteps();
+    const map = {};
+    if (steps.length === 0) return map;
+
+    const branches = allBranches();
+    const bestPathNodes =
+      projectPlanData().paths &&
+      projectPlanData().paths.length > 0 &&
+      Array.isArray(projectPlanData().paths[0].path)
+        ? projectPlanData().paths[0].path
+        : [];
+
+    const unmatched = new Set(steps.map((_, i) => i));
+
+    branches.forEach((b) => {
+      const idSlug = slugifyId(b.id);
+      const idCompact = idSlug.replace(/_/g, '');
+      const keywords = b.branch
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length > 3 && !['and', 'with', 'for', 'the'].includes(w));
+
+      const matched = [];
+      steps.forEach((s, idx) => {
+        const hay = `${s.fromAtom} ${s.toAtom}`.toLowerCase();
+        const hayCompact = hay.replace(/_/g, '');
+        if (
+          hay.includes(idSlug) ||
+          hayCompact.includes(idCompact) ||
+          keywords.some(kw => hay.includes(kw))
+        ) {
+          matched.push(s);
+          unmatched.delete(idx);
+        }
+      });
+
+      map[b.id] = matched;
+    });
+
+    // Partition any unmapped DAG phases sequentially across remaining cards so every card displays its corresponding plan segment
+    const remainingSteps = Array.from(unmatched).map(i => steps[i]);
+    if (remainingSteps.length > 0) {
+      const emptyBranches = branches.filter(b => !map[b.id] || map[b.id].length === 0);
+      const targetList = emptyBranches.length > 0 ? emptyBranches : branches;
+      const chunkSize = Math.max(1, Math.ceil(remainingSteps.length / targetList.length));
+      targetList.forEach((b, idx) => {
+        const slice = remainingSteps.slice(idx * chunkSize, (idx + 1) * chunkSize);
+        if (slice.length > 0) {
+          map[b.id] = [...(map[b.id] || []), ...slice];
+        }
+      });
+    }
+
+    // Annotate critical-path membership if bestPathNodes hits any atom in slice
+    Object.keys(map).forEach((bId) => {
+      const slice = map[bId];
+      if (!slice || slice.length === 0) return;
+      const onCritical = slice.some(
+        s => s.isCritical || bestPathNodes.includes(s.fromAtom) || bestPathNodes.includes(s.toAtom)
+      );
+      map[bId] = slice.map(s => ({ ...s, onCritical }));
+    });
+
+    return map;
   });
 
   const progressBarPercent = () => {
@@ -475,12 +528,13 @@ function App() {
     return Math.min(100, Math.max(15, (step / 4) * 100));
   };
 
-  const downloadTemplateFile = (item) => {
-    const paramSummary = Object.entries(modalParams())
+  const downloadTemplateFile = (item, paramsOverride = null) => {
+    const activeParams = paramsOverride || item.parameters || {};
+    const paramSummary = Object.entries(activeParams)
       .map(([k, v]) => `  - ${formatParamLabel(k)}: ${v}`)
       .join('\n');
 
-    const fileContent = `=== SPECIFICATION TEMPLATE ===\nArtifact: ${item.name}\nStandard: ${item.standardRef || 'N/A'}\nCriteria: ${item.acceptanceCriteria || 'N/A'}\nTimestamp: ${new Date().toISOString()}\n\nParameters:\n${paramSummary}\n\n<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">\n  <rect width="100%" height="100%" fill="#ffffff"/>\n  <text x="50" y="50" font-family="monospace" font-size="18" font-weight="bold">${item.name}</text>\n  ${Object.entries(modalParams()).map(([k, v], i) => `<text x="50" y="${90 + (i * 26)}" font-family="monospace" font-size="12" fill="#333333">${formatParamLabel(k)}: ${v}</text>`).join('\n  ')}\n</svg>`;
+    const fileContent = `=== SPECIFICATION TEMPLATE ===\nArtifact: ${item.name}\nStandard: ${item.standardRef || 'N/A'}\nCriteria: ${item.acceptanceCriteria || 'N/A'}\nTimestamp: ${new Date().toISOString()}\n\nParameters:\n${paramSummary}\n\n<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600">\n  <rect width="100%" height="100%" fill="#ffffff"/>\n  <text x="50" y="50" font-family="monospace" font-size="18" font-weight="bold">${item.name}</text>\n  ${Object.entries(activeParams).map(([k, v], i) => `<text x="50" y="${90 + (i * 26)}" font-family="monospace" font-size="12" fill="#333333">${formatParamLabel(k)}: ${v}</text>`).join('\n  ')}\n</svg>`;
 
     const blob = new Blob([fileContent], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -494,12 +548,10 @@ function App() {
     setGlobalProgress(`Exported template_${item.name}.svg`);
   };
 
-  const generateIncompleteManualPdf = async () => {
-    setIsCompiling(true);
-    setCompileProgressText('Compiling assembly manual...');
+  const buildIncompleteManualPdfBlob = () => {
+    if (typeof window === 'undefined' || !window.pdfMake) return Promise.resolve(null);
 
-    await new Promise(r => setTimeout(r, 150));
-
+    const planMap = planSliceByBranchId();
     const contentBody = [
       { text: 'MARINE ASSEMBLY & COMPLIANCE MANUAL', fontSize: 16, bold: true, margin: [0, 0, 0, 4] },
       { text: `Generated: ${new Date().toISOString()}`, fontSize: 8, color: '#666', margin: [0, 0, 0, 14] },
@@ -510,6 +562,33 @@ function App() {
       branches.forEach((b, idx) => {
         const isUploaded = b.status === 'Uploaded & Verified';
         const stepNum = `0${idx + 1}`.slice(-2);
+        const planSlice = planMap[b.id] || [];
+
+        const stackItems = [
+          { text: b.branch, fontSize: 10, bold: true, color: '#111', margin: [0, 0, 0, 2] },
+          { text: `${b.standardRef || b.category} · ${b.type}`, fontSize: 8, color: '#555', margin: [0, 0, 0, 4] },
+          {
+            text: b.tasks.map((t, ti) => `${ti + 1}. ${t}`).join('\n'),
+            fontSize: 8,
+            color: '#222',
+            margin: [0, 0, 0, 4]
+          }
+        ];
+
+        if (planSlice.length > 0) {
+          stackItems.push({
+            text: `PLAN SEQUENCE: ${planSlice.map(p => `[${p.stepNum}] ${p.fromTitle} -> ${p.toTitle} (${p.capacity} u/cyc)`).join(' | ')}`,
+            fontSize: 7.5,
+            color: '#3730a3',
+            margin: [0, 0, 0, 4]
+          });
+        }
+
+        stackItems.push(
+          isUploaded
+            ? { text: `VERIFIED: ${b.name}`, fontSize: 7, color: '#065f46' }
+            : { text: `PENDING: ${b.name}`, fontSize: 7, color: '#991b1b' }
+        );
 
         contentBody.push({
           table: {
@@ -517,28 +596,7 @@ function App() {
             body: [
               [
                 { text: stepNum, fontSize: 12, bold: true, alignment: 'center', fillColor: '#18181b', color: '#fff', margin: [4, 10, 4, 10] },
-                {
-                  stack: [
-                    { text: b.branch, fontSize: 10, bold: true, color: '#111', margin: [0, 0, 0, 2] },
-                    { text: `${b.standardRef || b.category} · ${b.type}`, fontSize: 8, color: '#555', margin: [0, 0, 0, 4] },
-                    {
-                      text: b.tasks.map((t, ti) => `${ti + 1}. ${t}`).join('\n'),
-                      fontSize: 8,
-                      color: '#222',
-                      margin: [0, 0, 0, 4]
-                    },
-                    isUploaded ? {
-                      text: `VERIFIED: ${b.name}`,
-                      fontSize: 7,
-                      color: '#065f46'
-                    } : {
-                      text: `PENDING: ${b.name}`,
-                      fontSize: 7,
-                      color: '#991b1b'
-                    }
-                  ],
-                  margin: [6, 5, 6, 5]
-                }
+                { stack: stackItems, margin: [6, 5, 6, 5] }
               ]
             ]
           },
@@ -566,16 +624,81 @@ function App() {
       defaultStyle: { font: 'Helvetica' }
     };
 
-    if (typeof window !== 'undefined' && window.pdfMake) {
+    return new Promise((resolve) => {
       try {
-        window.pdfMake.createPdf(docDefinition).download('marine_compliance_manual.pdf');
+        window.pdfMake.createPdf(docDefinition).getBlob((blob) => resolve(blob));
       } catch (err) {
         console.error('pdfMake error:', err);
+        resolve(null);
       }
-    }
+    });
+  };
 
-    setIsCompiling(false);
-    setCompileProgressText('');
+  const exportIncompleteManualZip = async () => {
+    setIsExportingZip(true);
+    setExportProgressText('Compiling incomplete manual PDF & archiving artifacts...');
+
+    await new Promise(r => setTimeout(r, 120));
+
+    try {
+      const zip = new JSZip();
+
+      const pdfBlob = await buildIncompleteManualPdfBlob();
+      if (pdfBlob) {
+        zip.file('incomplete_manual.pdf', pdfBlob);
+      }
+
+      if (orderedManualSteps().length > 0) {
+        zip.file(
+          'project_action_plan.json',
+          JSON.stringify(
+            {
+              generatedAt: new Date().toISOString(),
+              cacheKey: projectPlanData().cacheKey,
+              steps: orderedManualSteps(),
+              paths: projectPlanData().paths
+            },
+            null,
+            2
+          )
+        );
+      }
+
+      const planMap = planSliceByBranchId();
+      const packFolder = (folder, list) => {
+        list.forEach((b) => {
+          folder.file(b.name, b.content);
+          const planSlice = planMap[b.id] || [];
+          const planSection =
+            planSlice.length > 0
+              ? `\n\nPROJECT PLAN SEGMENT:\n${planSlice
+                  .map(p => `- Step ${p.stepNum}: ${p.fromTitle} -> ${p.toTitle} (${p.capacity} u/cyc, ${p.lossPct}% var)`)
+                  .join('\n')}`
+              : '';
+          folder.file(
+            `${b.name}.instructions.txt`,
+            `STATUS: ${b.status}\nSTANDARD: ${b.standardRef || 'N/A'}\nCRITERIA: ${b.acceptanceCriteria || 'N/A'}\n\nTASKS:\n${b.tasks.map((t, i) => `${i + 1}. ${t}`).join('\n')}${planSection}`
+          );
+        });
+      };
+
+      packFolder(zip.folder('catamaran_artifacts'), catBranches());
+      packFolder(zip.folder('pier_artifacts'), pierBranches());
+
+      const content = await zip.generateAsync({ type: 'blob' });
+      const url = URL.createObjectURL(content);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'incomplete_manual_package.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setGlobalProgress('Exported incomplete_manual_package.zip (includes incomplete_manual.pdf + artifacts)');
+    } finally {
+      setIsExportingZip(false);
+      setExportProgressText('');
+    }
   };
 
   const handleFileUpload = (domain, id, e) => {
@@ -597,31 +720,6 @@ function App() {
     reader.readAsText(file);
   };
 
-  const downloadZip = async () => {
-    const zip = new JSZip();
-    const packFolder = (folder, list) => {
-      list.forEach((b) => {
-        folder.file(b.name, b.content);
-        folder.file(
-          `${b.name}.instructions.txt`,
-          `STANDARD: ${b.standardRef || 'N/A'}\nCRITERIA: ${b.acceptanceCriteria || 'N/A'}\n\nTASKS:\n${b.tasks.map((t, i) => `${i + 1}. ${t}`).join('\n')}`
-        );
-      });
-    };
-    packFolder(zip.folder('catamaran_artifacts'), catBranches());
-    packFolder(zip.folder('pier_artifacts'), pierBranches());
-
-    const content = await zip.generateAsync({ type: 'blob' });
-    const url = URL.createObjectURL(content);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'marine_compliance_package.zip';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
-
   const calculateProgress = (branches) => {
     const uploaded = branches.filter(b => b.status === 'Uploaded & Verified').length;
     return Math.round((uploaded / branches.length) * 100);
@@ -631,26 +729,21 @@ function App() {
     const isUploaded = b.status === 'Uploaded & Verified';
     const primaryStd = b.standardRef ? b.standardRef.split('/')[0].trim() : '';
     const paramCount = Object.keys(b.parameters || {}).length;
+    const planSlice = () => planSliceByBranchId()[b.id] || [];
 
     return (
-      <div class="border-l-2 border-zinc-200 hover:border-zinc-900 pl-3.5 pr-2 py-3.5 transition group bg-zinc-50/70 hover:bg-zinc-100/70 rounded-r-lg">
-        <div class="grid grid-cols-1 sm:grid-cols-[12.5rem_minmax(0,1fr)_auto] items-center gap-3">
-          {/* Columnarly Aligned Badges */}
+      <div class="relative border-l-2 border-zinc-200 hover:border-zinc-900 pl-3.5 pr-2.5 pt-3.5 pb-6 transition group bg-zinc-50/70 hover:bg-zinc-100/70 rounded-r-lg">
+        <div class="grid grid-cols-1 sm:grid-cols-[7.75rem_minmax(0,1fr)_auto] items-center gap-3">
+          {/* Columnarly Aligned Category Badge */}
           <div
             onClick={() => openModal(domain, b)}
-            class="grid grid-cols-[7.75rem_3.75rem] items-center gap-1.5 cursor-pointer flex-shrink-0"
+            class="cursor-pointer flex-shrink-0"
           >
             <span
               title={b.category}
-              class={`text-[9px] uppercase tracking-wider font-mono px-1.5 py-1 rounded border text-center truncate ${getCategoryBadgeClass(b.category)}`}
+              class={`block w-full text-[9px] uppercase tracking-wider font-mono px-1.5 py-1 rounded border text-center truncate ${getCategoryBadgeClass(b.category)}`}
             >
               {b.category}
-            </span>
-            <span
-              title={b.type}
-              class={`text-[9px] uppercase tracking-wider font-mono px-1.5 py-1 rounded border text-center truncate ${getTypeBadgeClass(b.type)}`}
-            >
-              {b.type}
             </span>
           </div>
 
@@ -666,16 +759,8 @@ function App() {
             </Show>
           </div>
 
-          {/* Action Controls */}
+          {/* Icon-Only Action Controls */}
           <div class="flex items-center gap-1.5 flex-shrink-0">
-            <button
-              type="button"
-              onClick={() => openTopologyModal(b)}
-              class="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-2.5 py-1.5 rounded text-[11px] font-medium transition cursor-pointer"
-            >
-              ⚡ Actions
-            </button>
-
             <button
               type="button"
               onClick={() => openModal(domain, b)}
@@ -697,13 +782,29 @@ function App() {
               <span>{paramCount}</span>
             </button>
 
+            {/* Download Template Icon (Icon Only) */}
+            <button
+              type="button"
+              onClick={() => downloadTemplateFile(b)}
+              title={`Download ${b.type} template (${b.name})`}
+              aria-label={`Download ${b.type} template`}
+              class={`inline-flex items-center justify-center border p-2 rounded transition cursor-pointer ${getTypeBadgeClass(b.type)}`}
+            >
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+            </button>
+
+            {/* Upload File Icon (Icon Only) */}
             <label
-              title={isUploaded ? `Verified: ${b.name} (click to replace)` : 'Upload verification file'}
-              aria-label={isUploaded ? `Verified: ${b.name}` : 'Upload verification file'}
+              title={isUploaded ? `Verified: ${b.name} (click to replace)` : `Upload ${b.type} verification file`}
+              aria-label={isUploaded ? `Verified: ${b.name}` : `Upload ${b.type} verification file`}
               class={
                 isUploaded
-                  ? 'cursor-pointer inline-flex items-center justify-center border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 p-2 rounded transition'
-                  : 'cursor-pointer inline-flex items-center justify-center border border-zinc-200 hover:border-zinc-300 bg-white text-zinc-700 hover:text-zinc-950 p-2 rounded transition'
+                  ? 'cursor-pointer inline-flex items-center justify-center border border-emerald-300 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 p-2 rounded transition'
+                  : `cursor-pointer inline-flex items-center justify-center border p-2 rounded transition ${getTypeBadgeClass(b.type)}`
               }
             >
               <Show
@@ -724,6 +825,53 @@ function App() {
             </label>
           </div>
         </div>
+
+        {/* Corresponding Segment from Project-Wide Action Plan */}
+        <Show when={planSlice().length > 0}>
+          <div class="mt-2.5 pt-2 border-t border-zinc-200/80 space-y-1 pr-12">
+            <For each={planSlice().slice(0, 2)}>
+              {(seg) => (
+                <div
+                  onMouseEnter={() => {
+                    setShowProjectPlan(true);
+                    setHoveredNode(seg.fromAtom);
+                  }}
+                  onMouseLeave={() => setHoveredNode(null)}
+                  class="flex items-center justify-between gap-2 text-[10px] font-mono bg-indigo-50/70 hover:bg-indigo-100/80 border border-indigo-200/70 text-indigo-950 px-2 py-1 rounded transition cursor-default"
+                >
+                  <div class="truncate">
+                    <span class="font-bold text-indigo-700 mr-1.5">#{seg.stepNum}</span>
+                    <span>{seg.fromTitle}</span>
+                    <span class="text-indigo-400 mx-1">→</span>
+                    <span>{seg.toTitle}</span>
+                  </div>
+                  <div class="flex items-center gap-1.5 flex-shrink-0 text-[9px] text-indigo-700">
+                    <span>{seg.capacity} u/cyc</span>
+                    <Show when={seg.onCritical}>
+                      <span class="bg-indigo-600 text-white px-1 rounded">opt</span>
+                    </Show>
+                  </div>
+                </div>
+              )}
+            </For>
+            <Show when={planSlice().length > 2}>
+              <button
+                type="button"
+                onClick={() => setShowProjectPlan(true)}
+                class="text-[10px] font-mono text-indigo-700 hover:text-indigo-900 underline cursor-pointer"
+              >
+                +{planSlice().length - 2} more plan transitions
+              </button>
+            </Show>
+          </div>
+        </Show>
+
+        {/* Lower-Right Corner File Type Label */}
+        <span
+          class={`absolute bottom-1.5 right-2.5 text-[9px] font-mono uppercase tracking-wider px-1.5 py-0.2 rounded border pointer-events-none ${getTypeBadgeClass(b.type)}`}
+        >
+          {b.type}
+        </span>
       </div>
     );
   };
@@ -776,72 +924,126 @@ function App() {
               <button
                 type="button"
                 onClick={closeModal}
-                class="border border-zinc-300 text-zinc-700 text-xs font-medium px-3.5 py-1.5 rounded hover:bg-zinc-50 transition cursor-pointer">
-                Close
-              </button>
-              <button
-                type="button"
-                onClick={() => downloadTemplateFile(modalItem())}
                 class="bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium px-4 py-1.5 rounded transition cursor-pointer">
-                Download Template
+                Close
               </button>
             </div>
           </div>
         </div>
       </Show>
 
-      {/* Step Action Space Topology Modal */}
-      <Show when={topologyModalItem()}>
-        <div class="fixed inset-0 bg-zinc-900/70 backdrop-blur-xs z-50 flex items-center justify-center p-3 sm:p-5">
-          <div class="bg-white border border-zinc-200 rounded-xl p-5 max-w-4xl w-full shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto custom-scrollbar">
+      {/* ZIP Export Progress Modal */}
+      <Show when={isExportingZip()}>
+        <div class="fixed inset-0 bg-zinc-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-6">
+          <div class="bg-white border border-zinc-200 rounded-lg p-6 max-w-md w-full shadow-xl space-y-4">
+            <div class="flex items-center justify-between">
+              <h3 class="text-sm font-semibold text-zinc-900">{exportProgressText()}</h3>
+              <div class="w-4 h-4 border-2 border-zinc-900 border-t-transparent rounded-full animate-spin"></div>
+            </div>
+            <div class="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">
+              <div class="bg-zinc-900 h-full animate-pulse w-full"></div>
+            </div>
+          </div>
+        </div>
+      </Show>
 
-            {/* Header */}
-            <div class="flex items-start justify-between gap-3 border-b border-zinc-100 pb-3">
-              <div class="min-w-0 space-y-0.5">
-                <div class="flex items-center gap-2 flex-wrap">
-                  <span class="text-[9px] uppercase tracking-wider font-mono bg-indigo-600 text-white px-2 py-0.5 rounded">
-                    Action Topology
-                  </span>
-                  <span class="text-[10px] font-mono text-zinc-500">
-                    {topologyModalItem().standardRef || topologyModalItem().category} · {topologyModalItem().type}
-                  </span>
-                </div>
-                <h3 class="text-base font-semibold text-zinc-900 truncate">{topologyModalItem().branch}</h3>
-                <Show when={topologyModalItem().acceptanceCriteria}>
-                  <div class="text-[11px] text-zinc-600">
-                    <span class="font-mono text-zinc-500">Criteria:</span> {topologyModalItem().acceptanceCriteria}
-                  </div>
-                </Show>
+      <div class="max-w-7xl mx-auto px-5 pt-6 space-y-6">
+
+        {/* Header */}
+        <header class="border-b border-zinc-200 pb-3.5 flex flex-col md:flex-row justify-between items-start md:items-center gap-3">
+          <div>
+            <p class="text-[10px] uppercase tracking-widest text-zinc-500 font-medium">Industrial &amp; Municipal Compliance Pipeline</p>
+            <h1 class="text-xl font-semibold tracking-tight">Compliance Verifier &amp; Project Action Space Dashboard</h1>
+          </div>
+
+          <div class="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => generateProjectPlan(orderedManualSteps().length > 0)}
+              disabled={isPlanLoading()}
+              class="bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-400 text-white text-xs font-medium px-3.5 py-1.5 rounded transition cursor-pointer"
+            >
+              {isPlanLoading()
+                ? `Synthesizing Plan (${elapsedSeconds().toFixed(1)} s)...`
+                : orderedManualSteps().length > 0
+                ? '↻ Regenerate Project Plan'
+                : '⚡ Generate Project Plan'}
+            </button>
+
+            <Show when={orderedManualSteps().length > 0 || isPlanLoading()}>
+              <button
+                type="button"
+                onClick={() => setShowProjectPlan(prev => !prev)}
+                class="border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-medium px-3 py-1.5 rounded transition cursor-pointer"
+              >
+                {showProjectPlan() ? 'Hide Plan Graph' : `Show Plan Graph (${orderedManualSteps().length})`}
+              </button>
+            </Show>
+
+            <button
+              type="button"
+              onClick={exportIncompleteManualZip}
+              disabled={isExportingZip()}
+              class="bg-zinc-900 hover:bg-zinc-800 disabled:bg-zinc-400 text-white text-xs font-medium px-3.5 py-1.5 rounded transition cursor-pointer"
+            >
+              {isExportingZip() ? 'Exporting .ZIP...' : 'Export Incomplete Manual (.zip)'}
+            </button>
+          </div>
+        </header>
+
+        <Show when={globalProgress()}>
+          <div class="text-xs font-mono text-zinc-600 bg-zinc-50 border border-zinc-200 p-2 rounded-md">
+            {globalProgress()}
+          </div>
+        </Show>
+
+        {/* Project-Wide Action Space Plan View */}
+        <Show when={showProjectPlan()}>
+          <section class="border border-zinc-200 rounded-xl p-4 bg-zinc-50/70 space-y-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 pb-2.5">
+              <div class="flex items-center gap-2">
+                <span class="text-[9px] uppercase tracking-wider font-mono bg-indigo-600 text-white px-2 py-0.5 rounded">
+                  Master Action Space
+                </span>
+                <h2 class="text-sm font-semibold text-zinc-900">
+                  Unified Project Execution DAG ({allBranches().length} compliance steps)
+                </h2>
               </div>
 
-              <div class="flex items-center gap-2 flex-shrink-0">
-                <span class="font-mono text-[11px] font-semibold text-zinc-700 bg-zinc-100 border border-zinc-200 px-2.5 py-1 rounded">
+              <div class="flex items-center gap-2">
+                <span class="font-mono text-[11px] font-semibold text-zinc-700 bg-white border border-zinc-200 px-2.5 py-1 rounded">
                   {elapsedSeconds().toFixed(1)} s
                 </span>
-                <Show
-                  when={isTopologyLoading()}
-                  fallback={
-                    <button
-                      type="button"
-                      onClick={() => openTopologyModal(topologyModalItem(), true)}
-                      class="text-[11px] font-mono text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1 rounded cursor-pointer transition"
-                    >
-                      ↻ Regenerate
-                    </button>
-                  }
-                >
+                <Show when={isPlanLoading()}>
                   <button
                     type="button"
-                    onClick={cancelTopologyRequest}
+                    onClick={cancelProjectPlanRequest}
                     class="text-[11px] font-mono text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1 rounded cursor-pointer transition"
                   >
                     Cancel
                   </button>
                 </Show>
+                <Show when={!isPlanLoading() && projectPlanData().llmResponse}>
+                  <a
+                    href={`/api/pdf?cacheKey=${projectPlanData().cacheKey}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="border border-zinc-300 bg-white hover:border-zinc-400 text-zinc-700 text-[11px] font-medium px-2.5 py-1 rounded transition"
+                  >
+                    Plan Report (.pdf)
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setShowRawDebug(prev => !prev)}
+                    class="text-[11px] font-mono bg-white border border-zinc-200 hover:border-zinc-300 text-zinc-700 px-2.5 py-1 rounded cursor-pointer"
+                  >
+                    {showRawDebug() ? 'Hide Prolog' : 'Show Prolog'}
+                  </button>
+                </Show>
                 <button
                   type="button"
-                  onClick={closeTopologyModal}
-                  class="text-zinc-400 hover:text-zinc-800 text-sm font-mono px-2 py-1 cursor-pointer"
+                  onClick={() => setShowProjectPlan(false)}
+                  class="text-zinc-400 hover:text-zinc-800 text-xs font-mono px-1.5 py-1 cursor-pointer"
                 >
                   ✕
                 </button>
@@ -854,23 +1056,22 @@ function App() {
                 <span>{pipelineStage().label}</span>
                 <span>{pipelineStage().estimate}</span>
               </div>
-              <div class="w-full bg-zinc-100 h-1 rounded-full overflow-hidden">
+              <div class="w-full bg-zinc-200/70 h-1 rounded-full overflow-hidden">
                 <div
-                  class={isTopologyLoading() ? 'h-full bg-indigo-600 animate-pulse transition-all duration-300' : 'h-full bg-emerald-600 transition-all duration-300'}
+                  class={isPlanLoading() ? 'h-full bg-indigo-600 animate-pulse transition-all duration-300' : 'h-full bg-emerald-600 transition-all duration-300'}
                   style={`width: ${progressBarPercent()}%`}
                 ></div>
               </div>
             </div>
 
-            {/* Interactive Hoverable SVG Graph Topology */}
-            <div class="relative w-full h-64 bg-zinc-950 rounded-lg border border-zinc-800 overflow-hidden">
+            {/* Interactive Project-Wide DAG */}
+            <div class="relative w-full h-72 bg-zinc-950 rounded-lg border border-zinc-800 overflow-hidden">
               <div class="absolute top-2.5 left-3 z-10 pointer-events-none">
                 <span class="text-[10px] font-mono text-zinc-400 bg-zinc-900/90 border border-zinc-800 px-2 py-0.5 rounded">
-                  State DAG ({topologyGraphNodes().length} nodes · {topologyData().edges.length} edges) — hover node
+                  Project State DAG ({topologyGraphNodes().length} nodes · {projectPlanData().edges.length} edges) — hover node or step plan slice
                 </span>
               </div>
 
-              {/* Hover Node Inspector */}
               <Show when={hoveredNodeDetails()}>
                 {(info) => (
                   <div class="absolute top-2.5 right-3 z-20 w-64 bg-zinc-900/95 border border-indigo-500/60 rounded-lg p-2.5 shadow-xl text-left pointer-events-none space-y-1.5">
@@ -908,7 +1109,7 @@ function App() {
                 )}
               </Show>
 
-              <svg class="w-full h-full" viewBox="0 0 760 250" onMouseLeave={() => setHoveredNode(null)}>
+              <svg class="w-full h-full" viewBox="0 0 920 280" onMouseLeave={() => setHoveredNode(null)}>
                 <defs>
                   <marker id="arrow-default" viewBox="0 0 10 10" refX="25" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
                     <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#52525b" />
@@ -922,13 +1123,13 @@ function App() {
                   when={topologyGraphNodes().length > 0}
                   fallback={
                     <text x="50%" y="50%" fill="#a1a1aa" dominant-baseline="middle" text-anchor="middle" font-size="11" font-family="monospace">
-                      {isTopologyLoading()
-                        ? `Solving DAG (${elapsedSeconds().toFixed(1)} s)...`
+                      {isPlanLoading()
+                        ? `Solving project-wide DAG (${elapsedSeconds().toFixed(1)} s)...`
                         : 'No transitions returned.'}
                     </text>
                   }
                 >
-                  <For each={topologyData().edges}>
+                  <For each={projectPlanData().edges}>
                     {(e) => {
                       const coords = topologyNodeCoords();
                       const p1 = coords[e.from] || { x: 100, y: 100 };
@@ -967,7 +1168,7 @@ function App() {
                       const pt = topologyNodeCoords()[node] || { x: 100, y: 100 };
                       const active = hoveredNode();
                       const isHovered = active === node;
-                      const isNeighbor = active && (topologyData().edges || []).some(
+                      const isNeighbor = active && (projectPlanData().edges || []).some(
                         e => (e.from === active && e.to === node) || (e.to === active && e.from === node)
                       );
                       const isDimmed = active && !isHovered && !isNeighbor;
@@ -1006,158 +1207,31 @@ function App() {
               </svg>
             </div>
 
-            {/* Ordered Manual Steps (List-Only) */}
-            <Show when={!isTopologyLoading() && orderedManualSteps().length > 0}>
-              <div class="border border-zinc-200 rounded-lg overflow-hidden bg-white">
-                <div class="bg-zinc-900 text-white px-3.5 py-2 flex items-center justify-between">
-                  <span class="text-xs font-semibold">
-                    Execution Sequence ({orderedManualSteps().length} steps)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setShowRawDebug(prev => !prev)}
-                    class="text-[10px] font-mono bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-2 py-0.5 rounded cursor-pointer"
-                  >
-                    {showRawDebug() ? 'Hide Prolog' : 'Show Prolog'}
-                  </button>
-                </div>
-
-                <Show when={overviewBullets().length > 0}>
-                  <ul class="list-disc list-inside px-3.5 py-2 border-b border-zinc-200 text-[11px] text-zinc-600 space-y-0.5 bg-zinc-50">
-                    <For each={overviewBullets()}>
-                      {(point) => <li>{point}</li>}
-                    </For>
-                  </ul>
-                </Show>
-
-                <div class="divide-y divide-zinc-100">
-                  <For each={orderedManualSteps()}>
-                    {(step) => (
-                      <div
-                        class="flex items-start gap-3 px-3.5 py-2.5 hover:bg-zinc-50/70 transition"
-                        onMouseEnter={() => setHoveredNode(step.fromAtom)}
-                        onMouseLeave={() => setHoveredNode(null)}
-                      >
-                        <div class="font-mono text-xs font-bold text-zinc-900 bg-zinc-100 px-2 py-1 rounded flex-shrink-0">
-                          {step.stepNum}
-                        </div>
-
-                        <div class="flex-1 min-w-0 space-y-1">
-                          <div class="flex items-center justify-between gap-2 flex-wrap">
-                            <div class="text-xs font-semibold text-zinc-900">
-                              {step.fromTitle} <span class="text-zinc-400">→</span> {step.toTitle}
-                            </div>
-                            <div class="text-[10px] font-mono text-zinc-500">
-                              {step.capacity} units/cyc · {step.lossPct}% var
-                              <Show when={step.isCritical}> · optimal</Show>
-                              <Show when={step.isParallel}> · parallel</Show>
-                            </div>
-                          </div>
-
-                          <ol class="list-decimal list-inside text-[11px] text-zinc-600 space-y-0.5">
-                            <For each={step.checklist}>
-                              {(itemText, idx) => (
-                                <li class={idx() === step.checklist.length - 1 && step.lossPct >= 10 ? 'text-amber-800 font-medium' : ''}>
-                                  {itemText}
-                                </li>
-                              )}
-                            </For>
-                          </ol>
-                        </div>
-                      </div>
-                    )}
-                  </For>
-                </div>
-
-                <Show when={showRawDebug()}>
-                  <div class="border-t border-zinc-200 bg-zinc-950 p-3 grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <div>
-                      <div class="text-[10px] font-mono text-indigo-400 mb-1">edge/4 facts</div>
-                      <pre class="text-[11px] text-emerald-400 whitespace-pre-wrap overflow-x-auto h-28 font-mono">
-                        {topologyData().llmResponse}
-                      </pre>
-                    </div>
-                    <div>
-                      <div class="text-[10px] font-mono text-indigo-400 mb-1">tpl paths</div>
-                      <pre class="text-[11px] text-zinc-300 whitespace-pre-wrap overflow-x-auto h-28 font-mono">
-                        {topologyData().prologOutput}
-                      </pre>
-                    </div>
-                  </div>
-                </Show>
-              </div>
+            <Show when={overviewBullets().length > 0}>
+              <ul class="list-disc list-inside px-3 py-2 border border-zinc-200 rounded-lg text-[11px] text-zinc-600 space-y-0.5 bg-white">
+                <For each={overviewBullets()}>
+                  {(point) => <li>{point}</li>}
+                </For>
+              </ul>
             </Show>
 
-            {/* Footer */}
-            <div class="flex items-center justify-between pt-1">
-              <Show when={!isTopologyLoading() && topologyData().llmResponse} fallback={<div />}>
-                <a
-                  href={`/api/pdf?cacheKey=${topologyData().cacheKey}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="border border-zinc-300 hover:border-zinc-400 text-zinc-700 text-xs font-medium px-3.5 py-1.5 rounded-md transition"
-                >
-                  Download Step Report (.pdf)
-                </a>
-              </Show>
-              <button
-                type="button"
-                onClick={closeTopologyModal}
-                class="bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium px-4 py-1.5 rounded-md transition cursor-pointer"
-              >
-                Close
-              </button>
-            </div>
-
-          </div>
-        </div>
-      </Show>
-
-      {/* PDF Compilation Modal */}
-      <Show when={isCompiling()}>
-        <div class="fixed inset-0 bg-zinc-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-6">
-          <div class="bg-white border border-zinc-200 rounded-lg p-6 max-w-md w-full shadow-xl space-y-4">
-            <div class="flex items-center justify-between">
-              <h3 class="text-sm font-semibold text-zinc-900">{compileProgressText()}</h3>
-              <div class="w-4 h-4 border-2 border-zinc-900 border-t-transparent rounded-full animate-spin"></div>
-            </div>
-            <div class="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">
-              <div class="bg-zinc-900 h-full animate-pulse w-full"></div>
-            </div>
-          </div>
-        </div>
-      </Show>
-
-      <div class="max-w-7xl mx-auto px-5 pt-6 space-y-6">
-
-        {/* Header */}
-        <header class="border-b border-zinc-200 pb-3.5 flex flex-col md:flex-row justify-between items-start md:items-center gap-3">
-          <div>
-            <p class="text-[10px] uppercase tracking-widest text-zinc-500 font-medium">Industrial &amp; Municipal Compliance Pipeline</p>
-            <h1 class="text-xl font-semibold tracking-tight">Compliance Verifier &amp; Step Action Space Dashboard</h1>
-          </div>
-
-          <div class="flex items-center gap-2 flex-wrap">
-            <button
-              type="button"
-              onClick={generateIncompleteManualPdf}
-              disabled={isCompiling()}
-              class="bg-zinc-900 hover:bg-zinc-800 disabled:bg-zinc-400 text-white text-xs font-medium px-3.5 py-1.5 rounded transition cursor-pointer">
-              {isCompiling() ? 'Compiling Manual...' : 'Download Incomplete Manual (.pdf)'}
-            </button>
-            <button
-              type="button"
-              onClick={downloadZip}
-              class="border border-zinc-300 hover:border-zinc-400 text-zinc-700 text-xs font-medium px-3.5 py-1.5 rounded transition cursor-pointer">
-              Export .ZIP
-            </button>
-          </div>
-        </header>
-
-        <Show when={globalProgress()}>
-          <div class="text-xs font-mono text-zinc-600 bg-zinc-50 border border-zinc-200 p-2 rounded-md">
-            {globalProgress()}
-          </div>
+            <Show when={showRawDebug()}>
+              <div class="border border-zinc-800 rounded-lg bg-zinc-950 p-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <div class="text-[10px] font-mono text-indigo-400 mb-1">edge/4 facts</div>
+                  <pre class="text-[11px] text-emerald-400 whitespace-pre-wrap overflow-x-auto h-28 font-mono">
+                    {projectPlanData().llmResponse}
+                  </pre>
+                </div>
+                <div>
+                  <div class="text-[10px] font-mono text-indigo-400 mb-1">tpl paths</div>
+                  <pre class="text-[11px] text-zinc-300 whitespace-pre-wrap overflow-x-auto h-28 font-mono">
+                    {projectPlanData().prologOutput}
+                  </pre>
+                </div>
+              </div>
+            </Show>
+          </section>
         </Show>
 
         {/* Two-Column Responsive Inline Layout */}
@@ -1166,7 +1240,7 @@ function App() {
           {/* Column 1: Electric Catamaran */}
           <section class="flex flex-col">
             <div class="flex justify-between items-center mb-3.5 pb-2.5 border-b border-zinc-200">
-              <h2 class="text-sm font-semibold text-zinc-900">Electric Catamaran Manufacturing ({catBranches().length} steps)</h2>
+              <h2 class="text-sm font-semibold text-zinc-900">Electric Catamaran Manufacturing</h2>
               <span class="text-xs font-mono font-bold bg-zinc-100 text-zinc-800 px-2.5 py-1 rounded">
                 {calculateProgress(catBranches())}% Complete
               </span>
@@ -1182,7 +1256,7 @@ function App() {
           {/* Column 2: Pier & Boathouse Operations */}
           <section class="flex flex-col">
             <div class="flex justify-between items-center mb-3.5 pb-2.5 border-b border-zinc-200">
-              <h2 class="text-sm font-semibold text-zinc-900">Pier &amp; Boathouse Operations ({pierBranches().length} steps)</h2>
+              <h2 class="text-sm font-semibold text-zinc-900">Pier &amp; Boathouse Operations</h2>
               <span class="text-xs font-mono font-bold bg-zinc-100 text-zinc-800 px-2.5 py-1 rounded">
                 {calculateProgress(pierBranches())}% Complete
               </span>
