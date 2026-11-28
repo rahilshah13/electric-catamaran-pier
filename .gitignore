@@ -6,5 +6,7 @@
 !main.scala
 !logic.pl
 !app.jsx
+!action-space.jsx
+!acquistions.jsx
 !data/
 !data/catamaran.js
