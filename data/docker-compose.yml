@@ -1,0 +1,1096 @@
+# Build & Run Command:
+# docker compose up --build -d
+
+services:
+  segment-stream:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM python:3.12-slim
+        WORKDIR /app
+        RUN apt-get update && apt-get install -y --no-install-recommends gdal-bin libgdal-dev && rm -rf /var/lib/apt/lists/*
+        RUN pip install --no-cache-dir fastapi uvicorn requests geopandas pyproj shapely pyogrio
+        RUN cat <<'EOF' > server.py
+        import gc
+        import io
+        import json
+        import math
+        import os
+        import shutil
+        import zipfile
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+        from fastapi import FastAPI, Query
+        from fastapi.middleware.cors import CORSMiddleware
+        from fastapi.responses import StreamingResponse
+        import requests
+        import geopandas as gpd
+        from pyproj import Geod
+        from shapely.geometry import LineString, MultiLineString
+
+        GEOD = Geod(ellps="WGS84")
+        CACHE_DIR = Path(os.getenv("TIGER_CACHE_DIR", "/tmp/tiger_cache"))
+        TIGER_YEAR = int(os.getenv("TIGER_YEAR", "2024"))
+        DEFAULT_GRANULARITY_M = float(os.getenv("GRANULARITY_M", "15000.0"))
+
+        app = FastAPI(title="TIGER State Water Segment Live Streamer")
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=["*"],
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+        _COUNTIES_CACHE: list[str] | None = None
+        _COUNTY_BOUNDARY_CACHE: dict[tuple[str, float], list[dict]] = {}
+        _HTTP_SESSION = requests.Session()
+
+
+        def clean_float(val, ndigits: int | None = None):
+            try:
+                f = float(val)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(f):
+                return None
+            return round(f, ndigits) if ndigits is not None else f
+
+
+        def clean_str(val):
+            if val is None:
+                return None
+            s = str(val).strip()
+            if not s or s.lower() in ("nan", "none", "null"):
+                return None
+            return s
+
+
+        def sanitize_record(obj: dict) -> dict:
+            out = {}
+            for k, v in obj.items():
+                if isinstance(v, float):
+                    out[k] = v if math.isfinite(v) else None
+                else:
+                    out[k] = v
+            return out
+
+
+        def download_and_extract_zip(url: str, target_dir: Path, required: bool = False) -> bool:
+            if target_dir.exists() and any(target_dir.glob("*.shp")):
+                return True
+            try:
+                resp = _HTTP_SESSION.get(url, timeout=(10, 45))
+                if resp.status_code == 404:
+                    if required:
+                        raise RuntimeError("HTTP 404 for " + url)
+                    return False
+                resp.raise_for_status()
+                target_dir.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                    zf.extractall(target_dir)
+                return True
+            except Exception:
+                shutil.rmtree(target_dir, ignore_errors=True)
+                if required:
+                    raise
+                return False
+
+
+        def get_all_county_fips() -> list[str]:
+            global _COUNTIES_CACHE
+            if _COUNTIES_CACHE is not None:
+                return _COUNTIES_CACHE
+            county_dir = CACHE_DIR / ("tiger_" + str(TIGER_YEAR) + "_county")
+            url = (
+                "https://www2.census.gov/geo/tiger/TIGER"
+                + str(TIGER_YEAR)
+                + "/COUNTY/tl_"
+                + str(TIGER_YEAR)
+                + "_us_county.zip"
+            )
+            download_and_extract_zip(url, county_dir, required=True)
+            shp = next(county_dir.glob("*.shp"))
+            gdf = gpd.read_file(shp, engine="pyogrio")
+            geoids = sorted(gdf["GEOID"].dropna().astype(str).unique().tolist())
+            del gdf
+            _COUNTIES_CACHE = geoids
+            return geoids
+
+
+        def get_state_county_fips(state_fips: str) -> list[str]:
+            sf = state_fips.strip().zfill(2)
+            return [c for c in get_all_county_fips() if c.startswith(sf)]
+
+
+        def load_county_water_layer(fips5: str, layer: str) -> gpd.GeoDataFrame | None:
+            layer_upper = layer.upper()
+            layer_lower = layer.lower()
+            url = (
+                "https://www2.census.gov/geo/tiger/TIGER"
+                + str(TIGER_YEAR)
+                + "/"
+                + layer_upper
+                + "/tl_"
+                + str(TIGER_YEAR)
+                + "_"
+                + fips5
+                + "_"
+                + layer_lower
+                + ".zip"
+            )
+            out_dir = CACHE_DIR / ("tiger_" + str(TIGER_YEAR) + "_" + layer_lower) / fips5
+            if not download_and_extract_zip(url, out_dir, required=False):
+                return None
+            shp_files = list(out_dir.glob("*.shp"))
+            if not shp_files:
+                shutil.rmtree(out_dir, ignore_errors=True)
+                return None
+            try:
+                gdf = gpd.read_file(shp_files[0], engine="pyogrio")
+            except Exception:
+                shutil.rmtree(out_dir, ignore_errors=True)
+                return None
+            shutil.rmtree(out_dir, ignore_errors=True)
+            if gdf.empty:
+                return None
+            return gdf
+
+
+        def extract_lines(geom) -> list[LineString]:
+            if geom is None or geom.is_empty:
+                return []
+            if isinstance(geom, LineString):
+                return [geom]
+            if isinstance(geom, MultiLineString):
+                return list(geom.geoms)
+            if hasattr(geom, "geoms"):
+                lines = []
+                for g in geom.geoms:
+                    lines.extend(extract_lines(g))
+                return lines
+            return []
+
+
+        def segment_linestring(line: LineString, granularity_m: float, metadata: dict) -> list[dict]:
+            coords = []
+            for pt in line.coords:
+                if len(pt) < 2:
+                    continue
+                lon = clean_float(pt[0])
+                lat = clean_float(pt[1])
+                if lon is None or lat is None:
+                    continue
+                coords.append((lon, lat))
+            if len(coords) < 2:
+                return []
+
+            densified = [coords[0]]
+            for (lon1, lat1), (lon2, lat2) in zip(coords[:-1], coords[1:]):
+                _, _, dist_m = GEOD.inv(lon1, lat1, lon2, lat2)
+                d_clean = clean_float(dist_m)
+                if d_clean is not None and d_clean > granularity_m:
+                    n_pts = min(int(d_clean // granularity_m), 50)
+                    if n_pts > 0:
+                        for p_lon, p_lat in GEOD.npts(lon1, lat1, lon2, lat2, n_pts):
+                            c_lon = clean_float(p_lon)
+                            c_lat = clean_float(p_lat)
+                            if c_lon is not None and c_lat is not None:
+                                densified.append((c_lon, c_lat))
+                densified.append((lon2, lat2))
+
+            segments = []
+            for idx_seg, ((lon1, lat1), (lon2, lat2)) in enumerate(zip(densified[:-1], densified[1:])):
+                _, _, seg_len = GEOD.inv(lon1, lat1, lon2, lat2)
+                s_len = clean_float(seg_len, 2)
+                r_lat1 = clean_float(lat1, 6)
+                r_lon1 = clean_float(lon1, 6)
+                r_lat2 = clean_float(lat2, 6)
+                r_lon2 = clean_float(lon2, 6)
+                if None in (s_len, r_lat1, r_lon1, r_lat2, r_lon2) or s_len <= 0:
+                    continue
+                segments.append(sanitize_record({
+                    **metadata,
+                    "segment_index": idx_seg,
+                    "start_lat": r_lat1,
+                    "start_lon": r_lon1,
+                    "end_lat": r_lat2,
+                    "end_lon": r_lon2,
+                    "length_m": s_len,
+                }))
+            return segments
+
+
+        def get_county_boundary_set(fips5: str, granularity_m: float) -> list[dict]:
+            key = (fips5, granularity_m)
+            if key in _COUNTY_BOUNDARY_CACHE:
+                return _COUNTY_BOUNDARY_CACHE[key]
+
+            boundary_segs = []
+            area_gdf = load_county_water_layer(fips5, "AREAWATER")
+            if area_gdf is not None:
+                for _, row in area_gdf.iterrows():
+                    if row.geometry is None or row.geometry.is_empty:
+                        continue
+                    meta = {
+                        "county_fips": fips5,
+                        "source": "AREAWATER",
+                        "hydro_id": clean_str(row.get("HYDROID")),
+                        "feature_name": clean_str(row.get("FULLNAME")),
+                        "mtfcc": clean_str(row.get("MTFCC")),
+                    }
+                    for line in extract_lines(row.geometry.boundary):
+                        boundary_segs.extend(segment_linestring(line, granularity_m, meta))
+                del area_gdf
+
+            linear_gdf = load_county_water_layer(fips5, "LINEARWATER")
+            if linear_gdf is not None:
+                for _, row in linear_gdf.iterrows():
+                    if row.geometry is None or row.geometry.is_empty:
+                        continue
+                    meta = {
+                        "county_fips": fips5,
+                        "source": "LINEARWATER",
+                        "hydro_id": clean_str(row.get("HYDROID")),
+                        "feature_name": clean_str(row.get("FULLNAME")),
+                        "mtfcc": clean_str(row.get("MTFCC")),
+                    }
+                    for line in extract_lines(row.geometry):
+                        boundary_segs.extend(segment_linestring(line, granularity_m, meta))
+                del linear_gdf
+
+            if len(_COUNTY_BOUNDARY_CACHE) > 256:
+                oldest_key = next(iter(_COUNTY_BOUNDARY_CACHE))
+                del _COUNTY_BOUNDARY_CACHE[oldest_key]
+            _COUNTY_BOUNDARY_CACHE[key] = boundary_segs
+            gc.collect()
+            return boundary_segs
+
+
+        @app.get("/health")
+        def health():
+            return {"ok": True}
+
+
+        @app.get("/api/counties")
+        def list_counties(state_fips: str | None = Query(default=None)):
+            fips_list = get_state_county_fips(state_fips) if state_fips else get_all_county_fips()
+            return {"count": len(fips_list), "counties": fips_list}
+
+
+        @app.get("/api/stream/state")
+        def stream_state(
+            state_fips: str = Query("51", min_length=1, max_length=2),
+            granularity_m: float = Query(DEFAULT_GRANULARITY_M, ge=100.0, le=100000.0),
+        ):
+            sf = state_fips.strip().zfill(2)
+
+            def event_stream():
+                try:
+                    fips_list = get_state_county_fips(sf)
+                except Exception as exc:
+                    yield json.dumps({
+                        "type": "error",
+                        "state_fips": sf,
+                        "message": str(exc),
+                    }) + "\n"
+                    return
+
+                total_counties = len(fips_list)
+                if total_counties == 0:
+                    yield json.dumps({
+                        "type": "done",
+                        "state_fips": sf,
+                        "counties_done": 0,
+                        "total_counties": 0,
+                        "total_segments_emitted": 0,
+                    }) + "\n"
+                    return
+
+                total_segments_emitted = 0
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    futures = [pool.submit(get_county_boundary_set, fips5, granularity_m) for fips5 in fips_list]
+                    for idx, (fips5, fut) in enumerate(zip(fips_list, futures), start=1):
+                        try:
+                            segs = fut.result()
+                        except Exception:
+                            segs = []
+                        total_segments_emitted += len(segs)
+                        yield json.dumps({
+                            "type": "progress",
+                            "state_fips": sf,
+                            "county_fips": fips5,
+                            "counties_done": idx,
+                            "total_counties": total_counties,
+                            "county_segments": len(segs),
+                            "total_segments_emitted": total_segments_emitted,
+                            "segments": segs,
+                        }, allow_nan=False) + "\n"
+
+                yield json.dumps({
+                    "type": "done",
+                    "state_fips": sf,
+                    "counties_done": total_counties,
+                    "total_counties": total_counties,
+                    "total_segments_emitted": total_segments_emitted,
+                }, allow_nan=False) + "\n"
+
+            return StreamingResponse(
+                event_stream(),
+                media_type="application/x-ndjson",
+                headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
+            )
+        EOF
+        EXPOSE 8000
+        CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000"]
+    volumes:
+      - tiger_cache_vol:/tmp/tiger_cache
+    ports:
+      - "8000:8000"
+
+  web:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM node:22-alpine AS builder
+        WORKDIR /app
+        RUN cat <<'EOF' > package.json
+        {
+          "name": "tiger-water-segments-solid2",
+          "private": true,
+          "version": "1.0.0",
+          "type": "module",
+          "scripts": {
+            "build": "vite build"
+          },
+          "dependencies": {
+            "solid-js": "2.0.0",
+            "@solidjs/web": "2.0.0",
+            "d3-geo": "^3.1.1",
+            "topojson-client": "^3.1.0",
+            "us-atlas": "^3.0.1"
+          },
+          "devDependencies": {
+            "vite": "^8.0.0",
+            "@solidjs/vite-plugin": "3.0.0"
+          }
+        }
+        EOF
+        RUN npm install
+        RUN cat <<'EOF' > vite.config.js
+        import { defineConfig } from 'vite';
+        import solid from '@solidjs/vite-plugin';
+        export default defineConfig({
+          plugins: [solid()],
+          base: './',
+          build: {
+            target: 'esnext'
+          }
+        });
+        EOF
+        RUN cat <<'EOF' > index.html
+        <!DOCTYPE html>
+        <html lang="en">
+          <head>
+            <meta charset="UTF-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+            <title>State Water Boundaries</title>
+            <style>
+              * { box-sizing: border-box; margin: 0; padding: 0; }
+              html, body, #root {
+                width: 100%;
+                height: 100%;
+                overflow: hidden;
+                background: #090d16;
+                color: #e2e8f0;
+                font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+              }
+              select, button, input { font-family: inherit; }
+            </style>
+          </head>
+          <body>
+            <div id="root"></div>
+            <script type="module" src="/src/main.jsx"></script>
+          </body>
+        </html>
+        EOF
+        RUN mkdir -p src && cat <<'EOF' > src/main.jsx
+        import { createSignal, createMemo, onSettled, Show } from 'solid-js';
+        import { render } from '@solidjs/web';
+        import { geoMercator, geoPath } from 'd3-geo';
+        import { feature } from 'topojson-client';
+        import countiesUrl from 'us-atlas/counties-10m.json?url';
+
+        const WIDTH = 975;
+        const HEIGHT = 610;
+        const BYTES_PER_SEGMENT_EST = 64;
+        const DEFAULT_STATE_FIPS = '51';
+        const MIN_SEG_SPAN_PX = 0.35;
+
+        function getCoords(seg) {
+          const lon1 = Number(seg?.start_lon ?? seg?.lon1);
+          const lat1 = Number(seg?.start_lat ?? seg?.lat1);
+          const lon2 = Number(seg?.end_lon ?? seg?.lon2);
+          const lat2 = Number(seg?.end_lat ?? seg?.lat2);
+          if ([lon1, lat1, lon2, lat2].every(Number.isFinite)) {
+            return { lon1, lat1, lon2, lat2 };
+          }
+          return null;
+        }
+
+        function App() {
+          const [atlas, setAtlas] = createSignal(null);
+          const [selectedStateFips, setSelectedStateFips] = createSignal(DEFAULT_STATE_FIPS);
+          const [searchQuery, setSearchQuery] = createSignal('');
+          const [streamError, setStreamError] = createSignal('');
+          const [loadedCount, setLoadedCount] = createSignal(0);
+          const [countiesDone, setCountiesDone] = createSignal(0);
+          const [totalCounties, setTotalCounties] = createSignal(0);
+          const [selectedCountyFips, setSelectedCountyFips] = createSignal('ALL');
+          const [countyBreakdown, setCountyBreakdown] = createSignal([]);
+          const [maxMemoryMb, setMaxMemoryMb] = createSignal(512);
+          const [streamStatus, setStreamStatus] = createSignal('Idle');
+
+          let canvasEl;
+          let rafId = null;
+          let abortController = null;
+          let mounted = false;
+
+          const sceneCache = new Map();
+          let activeState = null;
+          let activeScene = null;
+          let activeFlat = new Float32Array(0);
+          let activeCountyFipsArr = new Uint32Array(0);
+          let activeSegmentCount = 0;
+          let activeCountyCounts = {};
+
+          const statesList = createMemo(() => {
+            const list = atlas()?.states ?? [];
+            const q = searchQuery().trim().toLowerCase();
+            if (!q) return list;
+            return list.filter(
+              (s) => s.name.toLowerCase().includes(q) || s.fips.toLowerCase() === q
+            );
+          });
+
+          const currentStateInfo = createMemo(() => {
+            const sf = selectedStateFips();
+            return (atlas()?.states ?? []).find((s) => s.fips === sf) ?? null;
+          });
+
+          const estimatedMemMb = createMemo(() =>
+            Number(((loadedCount() * BYTES_PER_SEGMENT_EST) / (1024 * 1024)).toFixed(1))
+          );
+
+          function ensureCapacity(extraCount) {
+            const needed = activeSegmentCount + extraCount;
+            if (needed <= activeFlat.length / 4) return;
+            const nextCap = Math.max(needed * 2, activeFlat.length * 2, 4096);
+            const nextArr = new Float32Array(nextCap * 4);
+            nextArr.set(activeFlat.subarray(0, activeSegmentCount * 4));
+            activeFlat = nextArr;
+
+            const nextFips = new Uint32Array(nextCap);
+            nextFips.set(activeCountyFipsArr.subarray(0, activeSegmentCount));
+            activeCountyFipsArr = nextFips;
+          }
+
+          function buildBasemapCanvas(stateFillPath2d, countiesOutlinePath2d, stateBorderPath2d) {
+            const off = document.createElement('canvas');
+            off.width = WIDTH;
+            off.height = HEIGHT;
+            const octx = off.getContext('2d');
+            if (!octx) return null;
+
+            octx.fillStyle = '#141e30';
+            octx.fill(stateFillPath2d);
+
+            octx.strokeStyle = 'rgba(148, 163, 184, 0.34)';
+            octx.lineWidth = 0.65;
+            octx.stroke(countiesOutlinePath2d);
+
+            octx.strokeStyle = '#94a3b8';
+            octx.lineWidth = 1.25;
+            octx.stroke(stateBorderPath2d);
+            return off;
+          }
+
+          function getOrCreateStateScene(topo, stateFips) {
+            const sf = String(stateFips).padStart(2, '0');
+            if (sceneCache.has(sf)) return sceneCache.get(sf);
+
+            const allStates = feature(topo, topo.objects.states).features;
+            const targetState = allStates.find(
+              (s) => String(s.id).padStart(2, '0') === sf
+            );
+
+            const allCounties = feature(topo, topo.objects.counties).features;
+            const stateCounties = allCounties.filter(
+              (c) => String(c.id).padStart(5, '0').slice(0, 2) === sf
+            );
+
+            const fitTarget =
+              targetState && stateCounties.length > 0
+                ? { type: 'FeatureCollection', features: [targetState, ...stateCounties] }
+                : targetState || { type: 'FeatureCollection', features: stateCounties };
+
+            const projection = geoMercator().fitExtent(
+              [[60, 92], [WIDTH - 280, HEIGHT - 32]],
+              fitTarget
+            );
+            const path = geoPath(projection);
+
+            const stateFillPath2d = new Path2D(targetState ? path(targetState) || '' : '');
+            const stateBorderPath2d = new Path2D(targetState ? path(targetState) || '' : '');
+            const countiesOutlinePath2d = new Path2D(
+              path({ type: 'FeatureCollection', features: stateCounties }) || ''
+            );
+            const basemapCanvas = buildBasemapCanvas(
+              stateFillPath2d,
+              countiesOutlinePath2d,
+              stateBorderPath2d
+            );
+
+            const built = {
+              stateFips: sf,
+              projection,
+              basemapCanvas,
+              countyCount: stateCounties.length
+            };
+            sceneCache.set(sf, built);
+            return built;
+          }
+
+          function syncCountyBreakdown(countsObj) {
+            const nameMap = atlas()?.countyNames ?? new Map();
+            const rows = Object.entries(countsObj || {})
+              .map(([fips5, count]) => ({
+                fips: fips5,
+                name: nameMap.get(fips5) || fips5,
+                count
+              }))
+              .sort((a, b) => b.count - a.count);
+            setCountyBreakdown(rows, { ownedWrite: true });
+          }
+
+          const drawCanvas = () => {
+            rafId = null;
+            const data = atlas();
+            if (!canvasEl || !data) return;
+
+            const scene = activeScene ?? getOrCreateStateScene(data.topo, selectedStateFips());
+            const ctx = canvasEl.getContext('2d');
+            if (!ctx) return;
+            const dpr = window.devicePixelRatio || 1;
+            const rect = canvasEl.getBoundingClientRect();
+            const cssW = Math.max(1, Math.floor(rect.width));
+            const cssH = Math.max(1, Math.floor(rect.height));
+
+            if (canvasEl.width !== cssW * dpr || canvasEl.height !== cssH * dpr) {
+              canvasEl.width = cssW * dpr;
+              canvasEl.height = cssH * dpr;
+            }
+
+            ctx.save();
+            ctx.scale(dpr, dpr);
+            ctx.clearRect(0, 0, cssW, cssH);
+
+            if (scene.basemapCanvas) {
+              ctx.drawImage(scene.basemapCanvas, 0, 0, cssW, cssH);
+            }
+
+            ctx.scale(cssW / WIDTH, cssH / HEIGHT);
+
+            const filterCountyNum =
+              selectedCountyFips() === 'ALL' ? 0 : Number(selectedCountyFips());
+            const hasFilter = filterCountyNum > 0;
+            const minSpan = hasFilter ? 0 : MIN_SEG_SPAN_PX;
+
+            ctx.lineCap = 'butt';
+            ctx.lineWidth = 1.0;
+            ctx.strokeStyle = hasFilter ? '#fb923c' : '#22d3ee';
+            ctx.beginPath();
+
+            const arr = activeFlat;
+            const fipsArr = activeCountyFipsArr;
+            for (let i = 0; i < activeSegmentCount; i++) {
+              if (filterCountyNum > 0 && fipsArr[i] !== filterCountyNum) continue;
+              const base = i * 4;
+              const x1 = arr[base];
+              const y1 = arr[base + 1];
+              const x2 = arr[base + 2];
+              const y2 = arr[base + 3];
+              if (
+                minSpan > 0 &&
+                Math.abs(x2 - x1) < minSpan &&
+                Math.abs(y2 - y1) < minSpan
+              ) {
+                continue;
+              }
+              ctx.moveTo(x1, y1);
+              ctx.lineTo(x2, y2);
+            }
+            ctx.stroke();
+
+            ctx.restore();
+          };
+
+          function scheduleDraw() {
+            if (rafId === null) {
+              rafId = requestAnimationFrame(drawCanvas);
+            }
+          }
+
+          function appendCountyBatch(batch, projection, fallbackCountyFips) {
+            if (!projection || !Array.isArray(batch) || batch.length === 0) return 0;
+            const temp = new Float32Array(batch.length * 4);
+            const tempFips = new Uint32Array(batch.length);
+            let added = 0;
+
+            for (let i = 0; i < batch.length; i++) {
+              const seg = batch[i];
+              const coords = getCoords(seg);
+              if (!coords) continue;
+              const p1 = projection([coords.lon1, coords.lat1]);
+              const p2 = projection([coords.lon2, coords.lat2]);
+              if (!p1 || !p2) continue;
+              const x1 = p1[0];
+              const y1 = p1[1];
+              const x2 = p2[0];
+              const y2 = p2[1];
+              if (![x1, y1, x2, y2].every(Number.isFinite)) continue;
+              const idx4 = added * 4;
+              temp[idx4] = x1;
+              temp[idx4 + 1] = y1;
+              temp[idx4 + 2] = x2;
+              temp[idx4 + 3] = y2;
+
+              const cfStr = String(seg?.county_fips ?? fallbackCountyFips ?? '').padStart(5, '0');
+              const cfNum = Number(cfStr) || 0;
+              tempFips[added] = cfNum;
+              if (cfNum > 0) {
+                activeCountyCounts[cfStr] = (activeCountyCounts[cfStr] || 0) + 1;
+              }
+
+              added++;
+            }
+
+            if (added === 0) return 0;
+            ensureCapacity(added);
+            activeFlat.set(temp.subarray(0, added * 4), activeSegmentCount * 4);
+            activeCountyFipsArr.set(tempFips.subarray(0, added), activeSegmentCount);
+            activeSegmentCount += added;
+            return added;
+          }
+
+          async function selectState(stateFips) {
+            const sf = String(stateFips).padStart(2, '0');
+            if (abortController) {
+              abortController.abort();
+              abortController = null;
+            }
+
+            activeState = sf;
+            setSelectedStateFips(sf, { ownedWrite: true });
+            setStreamError('', { ownedWrite: true });
+
+            const data = atlas();
+            activeScene = data ? getOrCreateStateScene(data.topo, sf) : null;
+            const projection = activeScene?.projection ?? null;
+            const totalC = activeScene?.countyCount ?? 0;
+
+            activeFlat = new Float32Array(8192 * 4);
+            activeCountyFipsArr = new Uint32Array(8192);
+            activeSegmentCount = 0;
+            activeCountyCounts = {};
+
+            setLoadedCount(0, { ownedWrite: true });
+            setCountiesDone(0, { ownedWrite: true });
+            setTotalCounties(totalC, { ownedWrite: true });
+            setSelectedCountyFips('ALL', { ownedWrite: true });
+            setCountyBreakdown([], { ownedWrite: true });
+            setStreamStatus('Streaming...', { ownedWrite: true });
+            scheduleDraw();
+
+            const controller = new AbortController();
+            abortController = controller;
+
+            try {
+              const url = '/api/stream/state?state_fips=' + encodeURIComponent(sf);
+              const res = await fetch(url, {
+                signal: controller.signal,
+                cache: 'no-store'
+              });
+              if (!res.ok || !res.body) {
+                const errText = await res.text().catch(() => '');
+                throw new Error('HTTP ' + res.status + (errText ? ': ' + errText.slice(0, 180) : ''));
+              }
+
+              const reader = res.body.getReader();
+              const decoder = new TextDecoder();
+              let buffer = '';
+              let lastUiSync = performance.now();
+              let doneCounties = 0;
+              let reportedTotal = totalC;
+              let receivedDone = false;
+              const maxBytes = Math.max(16, Number(maxMemoryMb()) || 512) * 1024 * 1024;
+              const maxItems = Math.floor(maxBytes / BYTES_PER_SEGMENT_EST);
+
+              while (mounted && !controller.signal.aborted && activeState === sf) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split('\n');
+                buffer = lines.pop() ?? '';
+
+                for (const line of lines) {
+                  const trimmed = line.trim();
+                  if (!trimmed) continue;
+                  const msg = JSON.parse(trimmed);
+
+                  if (msg.type === 'progress') {
+                    if (typeof msg.counties_done === 'number') doneCounties = msg.counties_done;
+                    if (typeof msg.total_counties === 'number' && msg.total_counties > 0) {
+                      reportedTotal = msg.total_counties;
+                    }
+
+                    const incoming = Array.isArray(msg.segments) ? msg.segments : [];
+                    const allowed = Math.max(0, maxItems - activeSegmentCount);
+                    if (allowed <= 0) {
+                      setLoadedCount(activeSegmentCount, { ownedWrite: true });
+                      setCountiesDone(doneCounties, { ownedWrite: true });
+                      setTotalCounties(reportedTotal, { ownedWrite: true });
+                      syncCountyBreakdown(activeCountyCounts);
+                      setStreamStatus('Memory cap reached', { ownedWrite: true });
+                      scheduleDraw();
+                      controller.abort();
+                      return;
+                    }
+
+                    const slice = incoming.length > allowed ? incoming.slice(0, allowed) : incoming;
+                    appendCountyBatch(slice, projection, msg.county_fips);
+
+                    const now = performance.now();
+                    if (doneCounties === 1 || now - lastUiSync > 100) {
+                      lastUiSync = now;
+                      setLoadedCount(activeSegmentCount, { ownedWrite: true });
+                      setCountiesDone(doneCounties, { ownedWrite: true });
+                      setTotalCounties(reportedTotal, { ownedWrite: true });
+                      syncCountyBreakdown(activeCountyCounts);
+                      scheduleDraw();
+                    }
+
+                    if (incoming.length > allowed) {
+                      setLoadedCount(activeSegmentCount, { ownedWrite: true });
+                      setCountiesDone(doneCounties, { ownedWrite: true });
+                      setTotalCounties(reportedTotal, { ownedWrite: true });
+                      syncCountyBreakdown(activeCountyCounts);
+                      setStreamStatus('Memory cap reached', { ownedWrite: true });
+                      scheduleDraw();
+                      controller.abort();
+                      return;
+                    }
+                  } else if (msg.type === 'done') {
+                    receivedDone = true;
+                    if (typeof msg.counties_done === 'number') doneCounties = msg.counties_done;
+                    if (typeof msg.total_counties === 'number' && msg.total_counties > 0) {
+                      reportedTotal = msg.total_counties;
+                    }
+                    setLoadedCount(activeSegmentCount, { ownedWrite: true });
+                    setCountiesDone(doneCounties, { ownedWrite: true });
+                    setTotalCounties(reportedTotal, { ownedWrite: true });
+                    syncCountyBreakdown(activeCountyCounts);
+                    setStreamStatus('Complete', { ownedWrite: true });
+                    scheduleDraw();
+                  } else if (msg.type === 'error') {
+                    throw new Error(msg.message || 'Backend stream error');
+                  }
+                }
+              }
+
+              if (mounted && !controller.signal.aborted && activeState === sf && !receivedDone) {
+                setLoadedCount(activeSegmentCount, { ownedWrite: true });
+                setCountiesDone(doneCounties, { ownedWrite: true });
+                setTotalCounties(reportedTotal, { ownedWrite: true });
+                syncCountyBreakdown(activeCountyCounts);
+                setStreamStatus('Incomplete stream', { ownedWrite: true });
+                scheduleDraw();
+              }
+            } catch (err) {
+              if (err?.name !== 'AbortError' && activeState === sf) {
+                setLoadedCount(activeSegmentCount, { ownedWrite: true });
+                syncCountyBreakdown(activeCountyCounts);
+                scheduleDraw();
+                setStreamStatus('Error', { ownedWrite: true });
+                const rawMsg = err instanceof Error ? '$$' + err.name + ': ' + err.message : String(err);
+                setStreamError(
+                  rawMsg.includes('Load failed')
+                    ? rawMsg + ' (connection reset or timeout during /api/stream/state)'
+                    : rawMsg,
+                  { ownedWrite: true }
+                );
+              }
+            }
+          }
+
+          async function initAtlas() {
+            try {
+              const res = await fetch(countiesUrl);
+              if (!res.ok) {
+                const errText = await res.text().catch(() => '');
+                throw new Error('Map load HTTP ' + res.status + (errText ? ': ' + errText.slice(0, 140) : ''));
+              }
+              const topo = await res.json();
+              const states = feature(topo, topo.objects.states).features
+                .map((s) => ({
+                  fips: String(s.id).padStart(2, '0'),
+                  name: s.properties?.name || String(s.id)
+                }))
+                .sort((a, b) => a.name.localeCompare(b.name));
+
+              const countyNames = new Map(
+                feature(topo, topo.objects.counties).features.map((c) => {
+                  const fips5 = String(c.id).padStart(5, '0');
+                  return [fips5, c.properties?.name || fips5];
+                })
+              );
+
+              setAtlas({ topo, states, countyNames }, { ownedWrite: true });
+              await selectState(selectedStateFips());
+            } catch (err) {
+              setStreamError(String(err), { ownedWrite: true });
+            }
+          }
+
+          onSettled(() => {
+            mounted = true;
+            initAtlas();
+            const onResize = () => scheduleDraw();
+            window.addEventListener('resize', onResize);
+            return () => {
+              mounted = false;
+              window.removeEventListener('resize', onResize);
+              if (rafId !== null) cancelAnimationFrame(rafId);
+              if (abortController) abortController.abort();
+            };
+          });
+
+          const handleSearchSelect = (val) => {
+            setSearchQuery(val, { ownedWrite: true });
+            const q = val.trim().toLowerCase();
+            if (!q) return;
+            const match =
+              (atlas()?.states ?? []).find((s) => s.name.toLowerCase() === q) ||
+              (atlas()?.states ?? []).find((s) => s.fips === q.padStart(2, '0')) ||
+              (atlas()?.states ?? []).find((s) => s.name.toLowerCase().startsWith(q));
+            if (match && match.fips !== selectedStateFips()) {
+              selectState(match.fips);
+            }
+          };
+
+          return (
+            <div style={{ width: '100%', height: '100%', position: 'relative' }}>
+              <header
+                style={{
+                  position: 'absolute',
+                  top: '12px',
+                  left: '12px',
+                  right: '12px',
+                  'z-index': 10,
+                  display: 'flex',
+                  'flex-direction': 'column',
+                  gap: '8px',
+                  background: 'rgba(15, 23, 42, 0.92)',
+                  border: '1px solid rgba(148, 163, 184, 0.25)',
+                  'border-radius': '10px',
+                  padding: '10px 14px'
+                }}
+              >
+                <div style={{ display: 'flex', gap: '8px', 'align-items': 'center', 'justify-content': 'center', 'flex-wrap': 'wrap' }}>
+                  <input
+                    type="search"
+                    list="us-states-list"
+                    placeholder="Search state (e.g. Virginia, California)..."
+                    value={searchQuery()}
+                    onInput={(e) => handleSearchSelect(e.currentTarget.value)}
+                    onChange={(e) => handleSearchSelect(e.currentTarget.value)}
+                    style={{
+                      width: '320px',
+                      background: '#090d16',
+                      color: '#e2e8f0',
+                      border: '1px solid rgba(56, 189, 248, 0.45)',
+                      'border-radius': '8px',
+                      padding: '6px 10px',
+                      'font-size': '13px'
+                    }}
+                  />
+                  <datalist id="us-states-list">
+                    {statesList().map((st) => (
+                      <option value={st.name} />
+                    ))}
+                  </datalist>
+                </div>
+
+                <div style={{ display: 'flex', gap: '12px', 'align-items': 'center', 'justify-content': 'space-between', 'flex-wrap': 'wrap', 'font-size': '12px' }}>
+                  <div style={{ display: 'flex', gap: '12px', 'align-items': 'center', 'flex-wrap': 'wrap' }}>
+                    <strong>{currentStateInfo()?.name ?? 'State'}</strong>
+                    <span>Counties: <strong>{countiesDone()}{totalCounties() > 0 ? '/' + totalCounties() : ''}</strong></span>
+                    <span>Segments: <strong style={{ color: '#22d3ee' }}>{loadedCount()}</strong></span>
+                    <span>Mem: <strong>{estimatedMemMb()}/{maxMemoryMb()} MB</strong></span>
+                    <span>Status: <strong>{streamStatus()}</strong></span>
+                    <Show when={streamError()}>
+                      <span style={{ color: '#f87171' }}>{streamError()}</span>
+                    </Show>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '8px', 'align-items': 'center', 'flex-wrap': 'wrap' }}>
+                    <label style={{ display: 'flex', gap: '4px', 'align-items': 'center' }}>
+                      Cap MB:
+                      <input
+                        type="number"
+                        min={16}
+                        max={2048}
+                        value={maxMemoryMb()}
+                        onInput={(e) => setMaxMemoryMb(Number(e.currentTarget.value) || 512, { ownedWrite: true })}
+                        style={{
+                          width: '64px',
+                          background: '#0f172a',
+                          color: '#e2e8f0',
+                          border: '1px solid rgba(148, 163, 184, 0.3)',
+                          'border-radius': '6px',
+                          padding: '4px 6px',
+                          'font-size': '12px'
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+              </header>
+
+              <aside
+                style={{
+                  position: 'absolute',
+                  top: '104px',
+                  right: '12px',
+                  bottom: '12px',
+                  width: '256px',
+                  'z-index': 9,
+                  display: 'flex',
+                  'flex-direction': 'column',
+                  background: 'rgba(15, 23, 42, 0.92)',
+                  border: '1px solid rgba(148, 163, 184, 0.25)',
+                  'border-radius': '10px',
+                  padding: '10px',
+                  'font-size': '12px'
+                }}
+              >
+                <div style={{ display: 'flex', 'justify-content': 'space-between', 'align-items': 'center', 'margin-bottom': '8px' }}>
+                  <strong>County Segments</strong>
+                  <Show when={selectedCountyFips() !== 'ALL'}>
+                    <button
+                      onClick={() => {
+                        setSelectedCountyFips('ALL', { ownedWrite: true });
+                        scheduleDraw();
+                      }}
+                      style={{
+                        background: 'rgba(251, 146, 60, 0.2)',
+                        color: '#fb923c',
+                        border: '1px solid rgba(251, 146, 60, 0.45)',
+                        'border-radius': '5px',
+                        padding: '2px 6px',
+                        'font-size': '11px',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      Show All
+                    </button>
+                  </Show>
+                </div>
+
+                <div style={{ 'overflow-y': 'auto', flex: 1 }}>
+                  <table style={{ width: '100%', 'border-collapse': 'collapse' }}>
+                    <tbody>
+                      {countyBreakdown().map((row) => {
+                        const active = selectedCountyFips() === row.fips;
+                        return (
+                          <tr
+                            onClick={() => {
+                              setSelectedCountyFips(active ? 'ALL' : row.fips, { ownedWrite: true });
+                              scheduleDraw();
+                            }}
+                            style={{
+                              'border-top': '1px solid rgba(148, 163, 184, 0.12)',
+                              background: active ? 'rgba(251, 146, 60, 0.16)' : 'transparent',
+                              cursor: 'pointer'
+                            }}
+                          >
+                            <td style={{ padding: '5px 4px', color: active ? '#fb923c' : '#e2e8f0' }}>
+                              {row.name}
+                            </td>
+                            <td
+                              style={{
+                                padding: '5px 4px',
+                                'text-align': 'right',
+                                color: active ? '#fb923c' : '#22d3ee',
+                                'font-variant-numeric': 'tabular-nums'
+                              }}
+                            >
+                              {row.count.toLocaleString()}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </aside>
+
+              <canvas
+                ref={(el) => {
+                  canvasEl = el;
+                  scheduleDraw();
+                }}
+                style={{ width: '100%', height: '100%', display: 'block' }}
+              />
+            </div>
+          );
+        }
+
+        window.addEventListener('error', (e) => {
+          const el = document.getElementById('root');
+          if (el) el.innerText = 'Runtime Error: ' + (e.error?.stack || e.message);
+        });
+
+        render(() => <App />, document.getElementById('root'));
+        EOF
+        RUN npm run build
+
+        FROM nginx:alpine
+        COPY --from=builder /app/dist /usr/share/nginx/html
+        RUN cat <<'NGINXEOF' > /etc/nginx/conf.d/default.conf
+        server {
+          listen 80;
+          root /usr/share/nginx/html;
+          index index.html;
+          location /api/ {
+            proxy_pass http://segment-stream:8000/api/;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_buffering off;
+            proxy_cache off;
+            proxy_read_timeout 600s;
+            proxy_send_timeout 600s;
+          }
+          location / {
+            try_files $$uri $$uri/ /index.html;
+          }
+        }
+        NGINXEOF
+        EXPOSE 80
+        CMD ["nginx", "-g", "daemon off;"]
+    ports:
+      - "8080:80"
+    depends_on:
+      - segment-stream
+
+volumes:
+  tiger_cache_vol:
