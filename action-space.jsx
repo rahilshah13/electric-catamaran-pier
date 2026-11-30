@@ -44,6 +44,23 @@ export function estimateEdgeHours(edge) {
   return Number((baseHours * reworkFactor).toFixed(1));
 }
 
+export function estimateEdgeCost(edge) {
+  const cap = Math.max(1, Number(edge?.capacity) || 1);
+  const loss = Math.min(0.9, Math.max(0, Number(edge?.loss) || 0));
+  if (edge && edge.cost !== undefined && edge.cost !== null && Number.isFinite(Number(edge.cost))) {
+    return Number((Number(edge.cost) * (1 + loss)).toFixed(2));
+  }
+  const base = 1200 * (24 / cap) * 0.25;
+  return Number((base * (1 + loss)).toFixed(2));
+}
+
+function formatUsdCompact(amount) {
+  const n = Number(amount) || 0;
+  if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `$${Math.round(n).toLocaleString('en-US')}`;
+  return `$${n.toFixed(0)}`;
+}
+
 function buildLayeredLayout(nodes, validEdges) {
   const NODE_W = 176;
   const NODE_H = 40;
@@ -172,12 +189,14 @@ function normalizeEdges(rawEdges) {
     seen.add(key);
     const capNum = Number(e.capacity);
     const lossNum = Number(e.loss);
+    const costNum = Number(e.cost);
     out.push({
       from,
       to,
       actionLabel: e.actionLabel || e.transition || '',
       capacity: Number.isFinite(capNum) && capNum > 0 ? capNum : 1,
-      loss: Number.isFinite(lossNum) && lossNum >= 0 ? lossNum : 0
+      loss: Number.isFinite(lossNum) && lossNum >= 0 ? lossNum : 0,
+      cost: Number.isFinite(costNum) && costNum >= 0 ? costNum : estimateEdgeCost({ capacity: capNum, loss: lossNum })
     });
   });
   return out;
@@ -189,6 +208,9 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
   const [elapsedSeconds, setElapsedSeconds] = createSignal(0);
   const [pipelineStage, setPipelineStage] = createSignal({ step: 0, label: 'Ready', estimate: '' });
   const [showRawDebug, setShowRawDebug] = createSignal(false);
+  const [kbDraft, setKbDraft] = createSignal('');
+  const [isSavingKb, setIsSavingKb] = createSignal(false);
+  const [kbStatus, setKbStatus] = createSignal('');
   const [hoveredNode, setHoveredNode] = createSignal(null);
   const [activeCardModal, setActiveCardModal] = createSignal(null);
   const [panOffset, setPanOffset] = createSignal({ x: 0, y: 0 });
@@ -276,7 +298,7 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
     } else if (statusText.startsWith('[2/4]')) {
       setPipelineStage({ step: 2, label: '2/4 Solving project DP paths (Trealla Prolog)', estimate: '< 2 s' });
     } else if (statusText.startsWith('[1/4]')) {
-      setPipelineStage({ step: 1, label: '1/4 Generating project edge/4 facts (Gemma 2B)', estimate: '~5–15 s' });
+      setPipelineStage({ step: 1, label: '1/4 Generating project edge/5 facts (Gemma 2B)', estimate: '~5–15 s' });
     }
   };
 
@@ -292,6 +314,88 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
       label: 'Cancelled',
       estimate: `${elapsedSeconds().toFixed(1)} s`
     });
+  };
+
+  const loadPrologKb = async () => {
+    setKbStatus('Loading Prolog KB...');
+    try {
+      const currentKey = projectPlanData().cacheKey;
+      const query = currentKey ? `?cacheKey=${encodeURIComponent(currentKey)}` : '';
+      const res = await fetch(`/api/kb${query}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const facts = data.facts || projectPlanData().llmResponse || '';
+      setKbDraft(facts);
+      if (data.cacheKey && !currentKey) {
+        const edges = normalizeEdges(data.edges || []);
+        setProjectPlanData((prev) => ({
+          ...prev,
+          cacheKey: data.cacheKey,
+          llmResponse: facts,
+          edges: edges.length > 0 ? edges : prev.edges
+        }));
+      }
+      setKbStatus(facts ? 'Loaded KB from disk' : 'No cached KB yet — edit or generate');
+    } catch (err) {
+      setKbDraft(projectPlanData().llmResponse || '');
+      setKbStatus(`Load fallback: ${err.message || String(err)}`);
+    }
+  };
+
+  const togglePrologKbEditor = async () => {
+    const nextOpen = !showRawDebug();
+    setShowRawDebug(nextOpen);
+    if (nextOpen) {
+      if (projectPlanData().llmResponse) {
+        setKbDraft(projectPlanData().llmResponse);
+      }
+      await loadPrologKb();
+    }
+  };
+
+  const appendSampleEdgeToKb = () => {
+    const existing = kbDraft().trim();
+    const newLine = 'edge(rfi_market_scan, sow_spec_lock, 10, 0.05, 1250.00).';
+    setKbDraft(existing ? `${existing}\n${newLine}` : newLine);
+  };
+
+  const savePrologKb = async () => {
+    setIsSavingKb(true);
+    setKbStatus('Sanitizing & solving edge/5 KB in Trealla Prolog...');
+    try {
+      const res = await fetch('/api/kb', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cacheKey: projectPlanData().cacheKey,
+          facts: kbDraft()
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      const edges = normalizeEdges(data.edges || []);
+      setKbDraft(data.llmResponse || kbDraft());
+      setProjectPlanData({
+        cacheKey: data.cacheKey || projectPlanData().cacheKey,
+        llmResponse: data.llmResponse || '',
+        explanation: data.explanation || projectPlanData().explanation,
+        edges,
+        paths: data.paths || [],
+        prologOutput: data.prologOutput || ''
+      });
+      setPipelineStage({
+        step: 4,
+        label: 'KB Verified (Manual Edit)',
+        estimate: `${edges.length} edges`
+      });
+      setKbStatus(`Saved & verified (${edges.length} edges)`);
+    } catch (err) {
+      setKbStatus(`Error: ${err.message || String(err)}`);
+    } finally {
+      setIsSavingKb(false);
+    }
   };
 
   const nodeLabelMap = createMemo(() => {
@@ -350,7 +454,8 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
             to: stepAtom,
             actionLabel: `${b.type} build`,
             capacity: 1,
-            loss: 0
+            loss: 0,
+            cost: 750
           });
         }
         const k2 = `${stepAtom}->${artNode}`;
@@ -361,7 +466,8 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
             to: artNode,
             actionLabel: 'release file',
             capacity: 1,
-            loss: 0
+            loss: 0,
+            cost: 250
           });
         }
       } else {
@@ -374,7 +480,8 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
               to: artNode,
               actionLabel: 'release file',
               capacity: 1,
-              loss: 0
+              loss: 0,
+              cost: 250
             });
           }
         });
@@ -384,16 +491,45 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
     return [...base, ...extra];
   });
 
+  const projectCostRange = createMemo(() => {
+    const edges = augmentedEdges();
+    const pkgs = acquisitionPackages() || {};
+    const branches = allBranches();
+
+    const pkgBudgets = branches
+      .map((b) => Number(pkgs[b.id]?.estimatedBudgetUsd))
+      .filter((v) => Number.isFinite(v) && v > 0);
+
+    const prologCosts = (projectPlanData().paths || [])
+      .map((p) => Number(p?.cost))
+      .filter((v) => Number.isFinite(v) && v > 0);
+
+    const activeSum = edges.reduce((acc, e) => acc + estimateEdgeCost(e), 0);
+    const baseMin = prologCosts.length > 0 ? Math.min(...prologCosts, activeSum) : activeSum;
+    const pkgExtra = pkgBudgets.reduce((acc, v) => acc + v, 0);
+
+    const minUsd = Number(Math.max(0, baseMin + pkgExtra * 0.85).toFixed(0));
+    const maxUsd = Number(
+      Math.max(minUsd, activeSum * 1.25 + (prologCosts.length > 0 ? Math.max(...prologCosts) : 0) + pkgExtra * 1.15).toFixed(0)
+    );
+
+    return {
+      minUsd,
+      maxUsd,
+      formatted: `${formatUsdCompact(minUsd)} – ${formatUsdCompact(maxUsd)}`
+    };
+  });
+
   const unifiedStagedPlan = createMemo(() => {
     const branches = allBranches();
     const edges = augmentedEdges();
     const pkgs = acquisitionPackages() || {};
 
     const stageDefs = [
-      { id: 1, title: 'Stage 1: RFI', hours: 0, steps: [] },
-      { id: 2, title: 'Stage 2: RFP/RFQ', hours: 0, steps: [] },
-      { id: 3, title: 'Stage 3: Build', hours: 0, steps: [] },
-      { id: 4, title: 'Stage 4: QA', hours: 0, steps: [] }
+      { id: 1, title: 'Stage 1: RFI', hours: 0, rawCost: 0, budgetUsd: 0, steps: [] },
+      { id: 2, title: 'Stage 2: RFP/RFQ', hours: 0, rawCost: 0, budgetUsd: 0, steps: [] },
+      { id: 3, title: 'Stage 3: Build', hours: 0, rawCost: 0, budgetUsd: 0, steps: [] },
+      { id: 4, title: 'Stage 4: QA', hours: 0, rawCost: 0, budgetUsd: 0, steps: [] }
     ];
 
     const unifiedSteps = branches.map((b) => {
@@ -406,6 +542,10 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
         relatedEdges.length > 0
           ? relatedEdges.reduce((sum, e) => sum + estimateEdgeHours(e), 0)
           : 6.0;
+      const edgeCost =
+        relatedEdges.length > 0
+          ? relatedEdges.reduce((sum, e) => sum + estimateEdgeCost(e), 0)
+          : 1000;
 
       const pkg = pkgs[b.id] || {
         stage: 'RFI',
@@ -413,6 +553,9 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
         vendorTarget: '',
         estimatedBudgetUsd: ''
       };
+
+      const budgetNum = Number(pkg.estimatedBudgetUsd);
+      const stepBudget = Number.isFinite(budgetNum) && budgetNum > 0 ? budgetNum : 0;
 
       const paramKeys = Object.keys(b.parameters || {});
       const isVerifiedFile = b.status === 'Uploaded & Verified';
@@ -423,7 +566,10 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
       else if (pkg.stage === 'SOW / Spec' || pkg.stage === 'RFP / RFQ' || pkg.stage === 'Vendor Vetting') stageIndex = 1;
 
       const roundedHours = Number(edgeHours.toFixed(1));
+      const roundedCost = Number(edgeCost.toFixed(2));
       stageDefs[stageIndex].hours = Number((stageDefs[stageIndex].hours + roundedHours).toFixed(1));
+      stageDefs[stageIndex].rawCost = Number((stageDefs[stageIndex].rawCost + roundedCost).toFixed(2));
+      stageDefs[stageIndex].budgetUsd = Number((stageDefs[stageIndex].budgetUsd + stepBudget).toFixed(2));
       stageDefs[stageIndex].steps.push(b.id);
 
       return {
@@ -444,14 +590,26 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
         stageNumber: stageIndex + 1,
         stageTitle: stageDefs[stageIndex].title,
         estimatedHours: roundedHours,
-        estimatedDays: Number((roundedHours / 8).toFixed(1))
+        estimatedDays: Number((roundedHours / 8).toFixed(1)),
+        estimatedCostUsd: roundedCost
       };
     });
 
-    const totalHours = Number(stageDefs.reduce((acc, s) => acc + s.hours, 0).toFixed(1));
+    const enrichedStages = stageDefs.map((st) => {
+      const minCostUsd = Number(Math.max(0, st.rawCost * 0.85 + st.budgetUsd * 0.85).toFixed(0));
+      const maxCostUsd = Number(Math.max(minCostUsd, st.rawCost * 1.25 + st.budgetUsd * 1.15).toFixed(0));
+      return {
+        ...st,
+        minCostUsd,
+        maxCostUsd,
+        costRangeLabel: `${formatUsdCompact(minCostUsd)} – ${formatUsdCompact(maxCostUsd)}`
+      };
+    });
+
+    const totalHours = Number(enrichedStages.reduce((acc, s) => acc + s.hours, 0).toFixed(1));
 
     return {
-      stages: stageDefs,
+      stages: enrichedStages,
       steps: unifiedSteps,
       totalHours,
       totalDays: Number((totalHours / 8).toFixed(1))
@@ -472,7 +630,6 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
     resetPan();
     setElapsedSeconds(0);
     setIsPlanLoading(true);
-    setShowRawDebug(false);
     setHoveredNode(null);
     setPipelineStage({
       step: 1,
@@ -497,7 +654,7 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
       });
     });
 
-    const projectPrompt = `Synthesize the unified project-wide operational action space DAG across all ${steps.length} Electric Catamaran Manufacturing and Pier & Boathouse Operations steps culminating in each step's output artifact file. Use step IDs (cat_01..cat_16, pier_01..pier_11) or step names in edge/4 transitions: ${stepSummary}`;
+    const projectPrompt = `Synthesize the unified project-wide operational action space DAG across all ${steps.length} Electric Catamaran Manufacturing and Pier & Boathouse Operations steps culminating in each step's output artifact file. Use step IDs (cat_01..cat_16, pier_01..pier_11) or step names in edge/5 transitions: ${stepSummary}`;
 
     try {
       const response = await fetch('/api/stream', {
@@ -541,6 +698,7 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
                   : `Verified (${elapsedSeconds().toFixed(1)} s)`,
                 estimate: `${edges.length} edges`
               });
+              setKbDraft(data.llmResponse || '');
               setProjectPlanData({
                 cacheKey: data.cacheKey || '',
                 llmResponse: data.llmResponse || '',
@@ -644,7 +802,8 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
               from: laidEdge.sources?.[0],
               to: laidEdge.targets?.[0],
               capacity: 1,
-              loss: 0
+              loss: 0,
+              cost: 0
             };
             const section = (laidEdge.sections && laidEdge.sections[0]) || null;
             let points = [];
@@ -710,6 +869,10 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
       allTouch.length > 0
         ? Number(allTouch.reduce((s, e) => s + estimateEdgeHours(e), 0).toFixed(1))
         : 4.0;
+    const estCost =
+      allTouch.length > 0
+        ? Number(allTouch.reduce((s, e) => s + estimateEdgeCost(e), 0).toFixed(0))
+        : 0;
 
     const matchedBranch = allBranches().find(
       (b) =>
@@ -737,6 +900,7 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
       atom: node,
       title: humanizeAtom(node, meta),
       estHours,
+      estCostFormatted: formatUsdCompact(estCost),
       shortSteps: shortSteps.slice(0, 3),
       incomingCount: incoming.length,
       outgoingCount: outgoing.length
@@ -806,6 +970,14 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
     pipelineStage,
     showRawDebug,
     setShowRawDebug,
+    kbDraft,
+    setKbDraft,
+    isSavingKb,
+    kbStatus,
+    loadPrologKb,
+    togglePrologKbEditor,
+    appendSampleEdgeToKb,
+    savePrologKb,
     hoveredNode,
     setHoveredNode,
     activeCardModal,
@@ -827,6 +999,7 @@ export function createActionSpaceController(allBranches, acquisitionPackages = (
     augmentedEdges,
     topologyGraphNodes,
     unifiedStagedPlan,
+    projectCostRange,
     hoveredNodeDetails,
     topologySectionByBranchId,
     progressBarPercent,
@@ -845,13 +1018,19 @@ export function ActionSpaceGraphPanel(props) {
     <Show when={plan().showProjectPlan()}>
       <section class="border border-zinc-200 rounded-xl p-4 bg-zinc-50/70 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 pb-2.5">
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-2 flex-wrap">
             <span class="text-[9px] uppercase tracking-wider font-mono bg-indigo-600 text-white px-2 py-0.5 rounded">
               Unified Action Space
             </span>
             <h2 class="text-sm font-semibold text-zinc-900">
               Action Space Topology ({totalSteps()} steps · ~{stagedPlan().totalHours}h / {stagedPlan().totalDays}d)
             </h2>
+            <span
+              title="Aggregate project cost range across topology transitions and acquisition estimates"
+              class="text-[11px] font-mono font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded"
+            >
+              Est. Cost: {plan().projectCostRange().formatted}
+            </span>
           </div>
 
           <div class="flex items-center gap-2 flex-wrap">
@@ -867,21 +1046,23 @@ export function ActionSpaceGraphPanel(props) {
                 Cancel
               </button>
             </Show>
-            <Show when={!plan().isPlanLoading() && plan().projectPlanData().llmResponse}>
-              <a
-                href={`/api/pdf?cacheKey=${plan().projectPlanData().cacheKey}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="border border-zinc-300 bg-white hover:border-zinc-400 text-zinc-700 text-[11px] font-medium px-2.5 py-1 rounded transition"
-              >
-                Plan Report (.pdf)
-              </a>
+            <Show when={!plan().isPlanLoading()}>
+              <Show when={plan().projectPlanData().cacheKey}>
+                <a
+                  href={`/api/pdf?cacheKey=${plan().projectPlanData().cacheKey}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="border border-zinc-300 bg-white hover:border-zinc-400 text-zinc-700 text-[11px] font-medium px-2.5 py-1 rounded transition"
+                >
+                  Plan Report (.pdf)
+                </a>
+              </Show>
               <button
                 type="button"
-                onClick={() => plan().setShowRawDebug((prev) => !prev)}
+                onClick={plan().togglePrologKbEditor}
                 class="text-[11px] font-mono bg-white border border-zinc-200 hover:border-zinc-300 text-zinc-700 px-2.5 py-1 rounded cursor-pointer"
               >
-                {plan().showRawDebug() ? 'Hide Prolog' : 'Show Prolog'}
+                {plan().showRawDebug() ? 'Hide Prolog KB' : 'Edit Prolog KB'}
               </button>
             </Show>
             <button
@@ -901,6 +1082,9 @@ export function ActionSpaceGraphPanel(props) {
                 <span class="font-semibold text-zinc-800">{st.title}</span>
                 <span class="text-zinc-400">({st.steps.length})</span>
                 <span class="font-bold text-indigo-700">~{st.hours}h</span>
+                <span class="font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded">
+                  {st.costRangeLabel}
+                </span>
               </div>
             )}
           </For>
@@ -963,9 +1147,14 @@ export function ActionSpaceGraphPanel(props) {
               <div class="absolute top-3 right-3 z-30 w-72 bg-zinc-900/95 border border-indigo-400/70 rounded-lg p-3 shadow-2xl text-left pointer-events-none space-y-2">
                 <div class="flex items-start justify-between gap-2">
                   <div class="text-xs font-semibold text-white leading-snug">{info().title}</div>
-                  <span class="text-[10px] font-mono bg-indigo-500/20 text-indigo-200 border border-indigo-400/40 px-1.5 py-0.5 rounded flex-shrink-0">
-                    ~{info().estHours}h
-                  </span>
+                  <div class="flex flex-col items-end gap-1 flex-shrink-0">
+                    <span class="text-[10px] font-mono bg-indigo-500/20 text-indigo-200 border border-indigo-400/40 px-1.5 py-0.5 rounded">
+                      ~{info().estHours}h
+                    </span>
+                    <span class="text-[10px] font-mono bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 px-1.5 py-0.5 rounded">
+                      {info().estCostFormatted}
+                    </span>
+                  </div>
                 </div>
                 <div class="text-[10px] font-mono text-zinc-400">
                   In: {info().incomingCount} · Out: {info().outgoingCount}
@@ -1009,7 +1198,7 @@ export function ActionSpaceGraphPanel(props) {
                 <text x="550" y="310" fill="#a1a1aa" dominant-baseline="middle" text-anchor="middle" font-size="11" font-family="monospace">
                   {plan().isPlanLoading()
                     ? `Generating project topology (${plan().elapsedSeconds().toFixed(1)} s)...`
-                    : 'Click Generate Project Plan to synthesize topology.'}
+                    : 'Click Generate Project Plan or Edit Prolog KB to build topology.'}
                 </text>
               }
             >
@@ -1019,7 +1208,10 @@ export function ActionSpaceGraphPanel(props) {
                   const isConnected = active && (e.from === active || e.to === active);
                   const isDimmed = active && !isConnected;
                   const hrs = estimateEdgeHours(e);
-                  const edgeText = e.actionLabel ? `${e.actionLabel} · ~${hrs}h` : `~${hrs}h · ${Math.round(e.loss * 100)}%`;
+                  const costLabel = formatUsdCompact(estimateEdgeCost(e));
+                  const edgeText = e.actionLabel
+                    ? `${e.actionLabel} · ~${hrs}h · ${costLabel}`
+                    : `~${hrs}h · ${costLabel} · ${Math.round(e.loss * 100)}%`;
                   return (
                     <g style={`opacity: ${isDimmed ? 0.16 : 1}; transition: opacity 120ms ease;`}>
                       <polyline
@@ -1096,18 +1288,62 @@ export function ActionSpaceGraphPanel(props) {
         </div>
 
         <Show when={plan().showRawDebug()}>
-          <div class="border border-zinc-800 rounded-lg bg-zinc-950 p-3 grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div>
-              <div class="text-[10px] font-mono text-indigo-400 mb-1">edge/4 facts</div>
-              <pre class="text-[11px] text-emerald-400 whitespace-pre-wrap overflow-x-auto h-28 font-mono">
-                {plan().projectPlanData().llmResponse}
-              </pre>
+          <div class="border border-zinc-800 rounded-lg bg-zinc-950 p-3.5 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2">
+              <div class="flex items-center gap-2">
+                <span class="text-[11px] font-mono font-semibold text-indigo-300">
+                  Prolog Edge Knowledge Base (edge/5)
+                </span>
+                <Show when={plan().kbStatus()}>
+                  <span class="text-[10px] font-mono text-zinc-400">· {plan().kbStatus()}</span>
+                </Show>
+              </div>
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={plan().loadPrologKb}
+                  class="text-[10px] font-mono bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 px-2.5 py-1 rounded cursor-pointer"
+                >
+                  Reload Disk KB
+                </button>
+                <button
+                  type="button"
+                  onClick={plan().appendSampleEdgeToKb}
+                  class="text-[10px] font-mono bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 px-2.5 py-1 rounded cursor-pointer"
+                >
+                  + Add edge/5
+                </button>
+                <button
+                  type="button"
+                  onClick={plan().savePrologKb}
+                  disabled={plan().isSavingKb()}
+                  class="text-[10px] font-mono font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-800 text-white px-3 py-1 rounded cursor-pointer transition"
+                >
+                  {plan().isSavingKb() ? 'Solving...' : 'Save & Re-Solve KB'}
+                </button>
+              </div>
             </div>
-            <div>
-              <div class="text-[10px] font-mono text-indigo-400 mb-1">tpl paths</div>
-              <pre class="text-[11px] text-zinc-300 whitespace-pre-wrap overflow-x-auto h-28 font-mono">
-                {plan().projectPlanData().prologOutput}
-              </pre>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div>
+                <div class="text-[10px] font-mono text-indigo-400 mb-1">
+                  edge(from, to, capacity, variance, cost_usd).
+                </div>
+                <textarea
+                  value={plan().kbDraft()}
+                  onInput={(e) => plan().setKbDraft(e.target.value)}
+                  rows={8}
+                  spellcheck={false}
+                  placeholder="edge(rfi_market_scan, sow_spec_lock, 10, 0.05, 1250.00)."
+                  class="w-full text-[11px] text-emerald-300 bg-zinc-900 border border-zinc-700 focus:border-indigo-400 focus:outline-none rounded p-2.5 font-mono leading-relaxed"
+                />
+              </div>
+              <div>
+                <div class="text-[10px] font-mono text-indigo-400 mb-1">Trealla Prolog Solved Paths (Path-Loss-Cost)</div>
+                <pre class="text-[11px] text-zinc-300 bg-zinc-900/70 border border-zinc-800 rounded p-2.5 whitespace-pre-wrap overflow-x-auto h-40 font-mono">
+                  {plan().projectPlanData().prologOutput || 'No solved paths yet. Click Save & Re-Solve KB.'}
+                </pre>
+              </div>
             </div>
           </div>
         </Show>
@@ -1193,7 +1429,7 @@ export function BranchTopologyTriggerAndModal(props) {
                         font-family="monospace"
                         text-anchor="middle"
                       >
-                        {e.actionLabel || `~${estimateEdgeHours(e)}h`}
+                        {e.actionLabel ? `${e.actionLabel} · ${formatUsdCompact(estimateEdgeCost(e))}` : `~${estimateEdgeHours(e)}h · ${formatUsdCompact(estimateEdgeCost(e))}`}
                       </text>
                     </g>
                   )}

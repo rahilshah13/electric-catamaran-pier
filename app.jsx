@@ -9,7 +9,8 @@ import {
 import {
   createActionSpaceController,
   ActionSpaceGraphPanel,
-  BranchTopologyTriggerAndModal
+  BranchTopologyTriggerAndModal,
+  estimateEdgeCost
 } from './action-space.jsx';
 import { AcquisitionsTab, createDefaultAcquisitionPackage } from './acquisitions.jsx';
 
@@ -91,6 +92,20 @@ function App() {
 
   const actionSpace = createActionSpaceController(allBranches, acquisitionPackages);
 
+  if (typeof window !== 'undefined') {
+    void actionSpace.loadPrologKb();
+  }
+
+  const openPrologKbEditor = async () => {
+    setActiveTab('compliance');
+    actionSpace.setShowProjectPlan(true);
+    if (!actionSpace.showRawDebug()) {
+      await actionSpace.togglePrologKbEditor();
+    } else {
+      await actionSpace.loadPrologKb();
+    }
+  };
+
   const openModal = (domain, item) => {
     setModalDomain(domain);
     setModalItem(item);
@@ -148,9 +163,11 @@ function App() {
 
     const sectionMap = actionSpace.topologySectionByBranchId();
     const pkgMap = acquisitionPackages();
+    const costRange = actionSpace.projectCostRange();
     const contentBody = [
       { text: 'MARINE ASSEMBLY & COMPLIANCE MANUAL', fontSize: 16, bold: true, margin: [0, 0, 0, 4] },
-      { text: `Generated: ${new Date().toISOString()}`, fontSize: 8, color: '#666', margin: [0, 0, 0, 14] },
+      { text: `Generated: ${new Date().toISOString()}`, fontSize: 8, color: '#666', margin: [0, 0, 0, 4] },
+      { text: `Estimated Project Cost Range: ${costRange.formatted}`, fontSize: 9, bold: true, color: '#065f46', margin: [0, 0, 0, 12] },
       { text: '1. ELECTRIC CATAMARAN MANUFACTURING', fontSize: 12, bold: true, margin: [0, 0, 0, 8] }
     ];
 
@@ -250,6 +267,7 @@ function App() {
         JSON.stringify(
           {
             generatedAt: new Date().toISOString(),
+            costRange: actionSpace.projectCostRange(),
             plan: actionSpace.unifiedStagedPlan(),
             edges: actionSpace.augmentedEdges()
           },
@@ -266,7 +284,10 @@ function App() {
           const topoSection =
             sec && sec.edges.length > 0
               ? `\n\nTOPOLOGY EDGES:\n${sec.edges
-                  .map((e) => `- ${e.from} -> ${e.to} (${e.capacity} u/cyc, ${Math.round(e.loss * 100)}% loss)`)
+                  .map(
+                    (e) =>
+                      `- ${e.from} -> ${e.to} (${e.capacity} u/cyc, ${Math.round(e.loss * 100)}% loss, $${estimateEdgeCost(e).toFixed(2)})`
+                  )
                   .join('\n')}`
               : '';
           folder.file(
@@ -518,6 +539,14 @@ function App() {
           </div>
 
           <div class="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={openPrologKbEditor}
+              class="border border-zinc-300 bg-white hover:bg-zinc-50 text-zinc-800 text-xs font-mono px-3 py-1.5 rounded transition cursor-pointer"
+            >
+              {actionSpace.showRawDebug() && actionSpace.showProjectPlan() ? 'Hide Prolog KB' : 'Edit Prolog KB'}
+            </button>
+
             <button
               type="button"
               onClick={() => actionSpace.generateProjectPlan(actionSpace.augmentedEdges().length > 0)}
