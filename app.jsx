@@ -93,7 +93,9 @@ function App() {
   const actionSpace = createActionSpaceController(allBranches, acquisitionPackages);
 
   if (typeof window !== 'undefined') {
-    void actionSpace.loadPrologKb();
+    setTimeout(() => {
+      void actionSpace.loadPrologKb();
+    }, 0);
   }
 
   const openPrologKbEditor = async () => {
